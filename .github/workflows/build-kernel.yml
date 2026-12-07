@@ -65,12 +65,10 @@ jobs:
           grep -q 'allow-multiple-definition' scripts/Makefile.host || \
             sed -i 's/HOSTLDFLAGS) -o/HOSTLDFLAGS) -Wl,--allow-multiple-definition -o/' scripts/Makefile.host
 
-          # (5) mt_gpufreq.h lives in base/power/mt6580 but is not on the default include path
-          grep -q 'drivers/misc/mediatek/base/power/mt6580' Makefile || \
-            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580' Makefile
-          # (6) some MTK subsystems include <mt-plat/...> without adding drivers/misc/mediatek/include
-          grep -q 'I$(srctree)/drivers/misc/mediatek/include$' Makefile || \
-            sed -i '/^KBUILD_CPPFLAGS += -I$(srctree)\/drivers\/misc\/mediatek\/base\/power\/mt6580/a KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include' Makefile
+          # (5) extra MTK include roots required by subsystems that omit them in their own Makefile
+          if ! grep -q 'MTK_CI_INCLUDES' Makefile; then
+            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a # MTK_CI_INCLUDES\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd' Makefile
+          fi
 
       - name: Configure (m502_defconfig)
         run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- m502_defconfig
