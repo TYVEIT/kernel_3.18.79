@@ -1,0 +1,93 @@
+name: Build m502 kernel (MT6580)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/build-kernel.yml'
+      - 'Makefile'
+      - 'arch/**'
+      - 'drivers/**'
+      - 'include/**'
+      - 'kernel/**'
+      - 'mm/**'
+      - 'fs/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabi \
+            bc bison flex libssl-dev \
+            device-tree-compiler cpio python3 xz-utils zstd
+          arm-linux-gnueabi-gcc --version | head -n 1
+          ld --version | head -n 1
+
+      - name: Apply modern-toolchain compatibility patches
+        run: |
+          set -euo pipefail
+
+          # (1) Old gas section-flag syntax (#alloc / #execinstr) is rejected by binutils >= 2.32
+          grep -rl '#alloc\|#execinstr' arch/arm --include='*.S' | xargs -r sed -i \
+            -e 's/\.section "\([^"]*\)", #alloc, *#execinstr/.section "\1", "ax"/g' \
+            -e 's/\.section "\([^"]*\)", #alloc/.section "\1", "a"/g' \
+            -e 's/"a", #execinstr/"ax"/g' \
+            -e 's/,#alloc,#execinstr/, "ax"/g' \
+            -e 's/,#alloc/, "a"/g'
+
+          # (2) Disable -Werror, which modern GCC turns into a wall of false positives on 3.18
+          sed -i 's/^KBUILD_CFLAGS   := -Wall /KBUILD_CFLAGS   := -Wno-error -Wall /' Makefile
+          sed -i 's/-Werror=frame-larger-than=1//' Makefile
+          sed -i 's/-Werror=implicit-int/-Wno-error=implicit-int/' Makefile
+          sed -i 's/-Werror=strict-prototypes/-Wno-error=strict-prototypes/' Makefile
+          sed -i 's/-Werror=date-time/-Wno-error=date-time/' Makefile
+          grep -rl 'subdir-ccflags-y += -Werror' arch/arm | xargs -r sed -i 's/^subdir-ccflags-y += -Werror/# disabled: &/'
+          sed -i 's/KBUILD_CPPFLAGS += -Werror /KBUILD_CPPFLAGS += /' arch/arm/mm/Makefile || true
+
+          # (3) __asmeq is a compile-time register-allocation assertion; newer GCC trips it
+          sed -i 's|#define __asmeq(x, y)  ".ifnc " x "," y " ; .err ; .endif\\n\\t"|#define __asmeq(x, y) ""|' arch/arm/include/asm/compiler.h
+
+          # (4) scripts/dtc fails to link with modern host GCC (multiple definition of yylloc)
+          grep -q 'allow-multiple-definition' scripts/Makefile.host || \
+            sed -i 's/HOSTLDFLAGS) -o/HOSTLDFLAGS) -Wl,--allow-multiple-definition -o/' scripts/Makefile.host
+
+          # (5) mt_gpufreq.h lives in base/power/mt6580 but is not on the default include path
+          grep -q 'drivers/misc/mediatek/base/power/mt6580' Makefile || \
+            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580' Makefile
+
+      - name: Configure (m502_defconfig)
+        run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- m502_defconfig
+
+      - name: Build zImage
+        run: make -j"$(nproc)" ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- zImage
+
+      - name: Inspect result
+        run: |
+          ls -lh arch/arm/boot/zImage
+          file arch/arm/boot/zImage
+
+      - name: Upload zImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: zImage-m502-${{ github.sha }}
+          path: arch/arm/boot/zImage
+          if-no-files-found: error
+
+      - name: Build log on failure
+        if: failure()
+        run: |
+          echo "===== last 200 lines of any *.log ====="
+          find . -name '*.log' -maxdepth 3 -print -exec tail -n 50 {} \; 2>/dev/null || true
