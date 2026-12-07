@@ -54,7 +54,7 @@ jobs:
           sed -i 's/-Werror=implicit-int/-Wno-error=implicit-int/' Makefile
           sed -i 's/-Werror=strict-prototypes/-Wno-error=strict-prototypes/' Makefile
           sed -i 's/-Werror=date-time/-Wno-error=date-time/' Makefile
-          grep -rl 'subdir-ccflags-y += -Werror' arch/arm | xargs -r sed -i 's/^subdir-ccflags-y += -Werror/# disabled: &/'
+          grep -rl --include='Makefile' 'subdir-ccflags-y += -Werror' . | xargs -r sed -i 's/^subdir-ccflags-y += -Werror/# disabled: &/'
           sed -i 's/KBUILD_CPPFLAGS += -Werror /KBUILD_CPPFLAGS += /' arch/arm/mm/Makefile || true
 
           # (3) __asmeq is a compile-time register-allocation assertion; newer GCC trips it
@@ -72,6 +72,8 @@ jobs:
         run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- m502_defconfig
 
       - name: Build zImage
+        env:
+          KCFLAGS: -Wno-error
         run: make -j"$(nproc)" ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- zImage
 
       - name: Inspect result
