@@ -67,7 +67,7 @@ jobs:
 
           # (5) extra MTK include roots required by subsystems that omit them in their own Makefile
           if ! grep -q 'MTK_CI_INCLUDES' Makefile; then
-            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a # MTK_CI_INCLUDES\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd' Makefile
+            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a # MTK_CI_INCLUDES\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/mmc/host/mediatek/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/cmdq/v2/mt6580' Makefile
           fi
 
       - name: Configure (m502_defconfig)
