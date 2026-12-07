@@ -54,7 +54,8 @@ jobs:
           sed -i 's/-Werror=implicit-int/-Wno-error=implicit-int/' Makefile
           sed -i 's/-Werror=strict-prototypes/-Wno-error=strict-prototypes/' Makefile
           sed -i 's/-Werror=date-time/-Wno-error=date-time/' Makefile
-          grep -rl --include='Makefile' 'subdir-ccflags-y += -Werror' . | xargs -r sed -i 's/^subdir-ccflags-y += -Werror/# disabled: &/'
+          # remove only the -Werror token: some lines also carry -I include paths that must be kept
+          grep -rl --include='Makefile' 'subdir-ccflags-y += -Werror' . | xargs -r sed -i 's/subdir-ccflags-y += -Werror/subdir-ccflags-y +=/'
           sed -i 's/KBUILD_CPPFLAGS += -Werror /KBUILD_CPPFLAGS += /' arch/arm/mm/Makefile || true
 
           # (3) __asmeq is a compile-time register-allocation assertion; newer GCC trips it
@@ -67,6 +68,9 @@ jobs:
           # (5) mt_gpufreq.h lives in base/power/mt6580 but is not on the default include path
           grep -q 'drivers/misc/mediatek/base/power/mt6580' Makefile || \
             sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580' Makefile
+          # (6) some MTK subsystems include <mt-plat/...> without adding drivers/misc/mediatek/include
+          grep -q 'I$(srctree)/drivers/misc/mediatek/include$' Makefile || \
+            sed -i '/^KBUILD_CPPFLAGS += -I$(srctree)\/drivers\/misc\/mediatek\/base\/power\/mt6580/a KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include' Makefile
 
       - name: Configure (m502_defconfig)
         run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- m502_defconfig
