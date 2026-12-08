@@ -37,39 +37,10 @@ jobs:
           arm-linux-gnueabi-gcc --version | head -n 1
           ld --version | head -n 1
 
-      - name: Apply modern-toolchain compatibility patches
-        run: |
-          set -euo pipefail
-
-          # (1) Old gas section-flag syntax (#alloc / #execinstr) is rejected by binutils >= 2.32
-          grep -rl '#alloc\|#execinstr' arch/arm --include='*.S' | xargs -r sed -i \
-            -e 's/\.section "\([^"]*\)", #alloc, *#execinstr/.section "\1", "ax"/g' \
-            -e 's/\.section "\([^"]*\)", #alloc/.section "\1", "a"/g' \
-            -e 's/"a", #execinstr/"ax"/g' \
-            -e 's/,#alloc,#execinstr/, "ax"/g' \
-            -e 's/,#alloc/, "a"/g'
-
-          # (2) Disable -Werror, which modern GCC turns into a wall of false positives on 3.18
-          sed -i 's/^KBUILD_CFLAGS   := -Wall /KBUILD_CFLAGS   := -Wno-error -Wall /' Makefile
-          sed -i 's/-Werror=frame-larger-than=1//' Makefile
-          sed -i 's/-Werror=implicit-int/-Wno-error=implicit-int/' Makefile
-          sed -i 's/-Werror=strict-prototypes/-Wno-error=strict-prototypes/' Makefile
-          sed -i 's/-Werror=date-time/-Wno-error=date-time/' Makefile
-          # remove only the -Werror token: some lines also carry -I include paths that must be kept
-          grep -rl --include='Makefile' 'subdir-ccflags-y += -Werror' . | xargs -r sed -i 's/subdir-ccflags-y += -Werror/subdir-ccflags-y +=/'
-          sed -i 's/KBUILD_CPPFLAGS += -Werror /KBUILD_CPPFLAGS += /' arch/arm/mm/Makefile || true
-
-          # (3) __asmeq is a compile-time register-allocation assertion; newer GCC trips it
-          sed -i 's|#define __asmeq(x, y)  ".ifnc " x "," y " ; .err ; .endif\\n\\t"|#define __asmeq(x, y) ""|' arch/arm/include/asm/compiler.h
-
-          # (4) scripts/dtc fails to link with modern host GCC (multiple definition of yylloc)
-          grep -q 'allow-multiple-definition' scripts/Makefile.host || \
-            sed -i 's/HOSTLDFLAGS) -o/HOSTLDFLAGS) -Wl,--allow-multiple-definition -o/' scripts/Makefile.host
-
-          # (5) extra MTK include roots required by subsystems that omit them in their own Makefile
-          if ! grep -q 'MTK_CI_INCLUDES' Makefile; then
-            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a # MTK_CI_INCLUDES\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/mmc/host/mediatek/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/cmdq/v2/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/uart/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/video/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/m4u/mt6580' Makefile
-          fi
+      # NOTE: modern-toolchain compatibility patches are committed into the
+      # source tree (see commit "Port: build closed-source config..."), so no
+      # runtime patching is needed here. Applying them again under `set -e`
+      # would fail because grep finds no matches.
 
       - name: Configure (closed_port_defconfig)
         run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- closed_port_defconfig
