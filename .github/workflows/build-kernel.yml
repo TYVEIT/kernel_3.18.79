@@ -1,9 +1,9 @@
-name: Build m502 kernel (MT6580)
+name: Build closed-source-port kernel (MT6580)
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, closed-source-port ]
     paths:
       - '.github/workflows/build-kernel.yml'
       - '.github/scripts/**'
@@ -71,8 +71,8 @@ jobs:
             sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a # MTK_CI_INCLUDES\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/mmc/host/mediatek/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/cmdq/v2/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/uart/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/video/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/m4u/mt6580' Makefile
           fi
 
-      - name: Configure (m502_defconfig)
-        run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- m502_defconfig
+      - name: Configure (closed_port_defconfig)
+        run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- closed_port_defconfig
 
       - name: Build zImage (keep-going, full log)
         env:
@@ -99,7 +99,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: zImage-m502-${{ github.sha }}
+          name: zImage-closed-port-${{ github.sha }}
           path: arch/arm/boot/zImage
           if-no-files-found: error
 
