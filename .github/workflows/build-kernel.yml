@@ -66,12 +66,31 @@ jobs:
           ls -lh arch/arm/boot/zImage
           file arch/arm/boot/zImage
 
+      - name: Pack boot.img
+        if: success()
+        run: |
+          python3 .github/scripts/mkbootimg_repack.py \
+            .github/boot/boot_header.bin \
+            .github/boot/ramdisk.gz \
+            arch/arm/boot/zImage \
+            boot.img 16777216
+          ls -lh boot.img
+          file boot.img
+
       - name: Upload zImage
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: zImage-closed-port-${{ github.sha }}
           path: arch/arm/boot/zImage
+          if-no-files-found: error
+
+      - name: Upload boot.img
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-img-closed-port-${{ github.sha }}
+          path: boot.img
           if-no-files-found: error
 
       - name: Upload build diagnostics
