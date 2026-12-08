@@ -2,7 +2,7 @@
 # Makefile for misc devices that really don't fit anywhere else.
 #
 
-# by nik-kst #subdir-ccflags-y += -Werror
+# by nik-kst #subdir-ccflags-y +=
 
 obj-$(CONFIG_IBM_ASM)		+= ibmasm/
 obj-$(CONFIG_AD525X_DPOT)	+= ad525x_dpot.o

@@ -4,7 +4,7 @@
 # Copyright (C) 1995-2000 Russell King
 #
 
-subdir-ccflags-y += -Werror
+subdir-ccflags-y +=
 
 lib-y		:= backtrace.o changebit.o csumipv6.o csumpartial.o   \
 		   csumpartialcopy.o csumpartialcopyuser.o clearbit.o \

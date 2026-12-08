@@ -41,6 +41,10 @@ LCM_DRIVER *lcm_driver_list[] = {
 #if defined(ILI9881C_HD_DSI_VDO_SBYH_U19_HSD)
 	&ili9881c_hd_dsi_vdo_sbyh_u19_hsd,
 #endif
+
+#if defined(AXS15231B_F240X1020_DSI_VDO_BOE_3D93)
+	&axs15231b_f240x1020_dsi_vdo_boe_3d93,
+#endif
 };
 
 unsigned char lcm_name_list[][128] = {
@@ -50,6 +54,10 @@ unsigned char lcm_name_list[][128] = {
 
 #if defined(ILI9881C_HD_DSI_VDO_SBYH_U19_HSD)
     "ili9881c_hd_dsi_vdo_sbyh_u19_hsd",
+#endif
+
+#if defined(AXS15231B_F240X1020_DSI_VDO_BOE_3D93)
+    "axs15231b_f240x1020_dsi_vdo_boe_3d93",
 #endif
 };
 

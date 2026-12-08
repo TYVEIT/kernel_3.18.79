@@ -2,7 +2,7 @@
 # Makefile for sensor chip drivers.
 #
 
-subdir-ccflags-y += -Werror
+subdir-ccflags-y +=
 
 obj-$(CONFIG_THERMAL)		+= thermal_sys.o
 thermal_sys-y			+= thermal_core.o

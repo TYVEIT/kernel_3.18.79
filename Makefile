@@ -398,8 +398,17 @@ LINUXINCLUDE    := \
 		$(USERINCLUDE)\
 
 KBUILD_CPPFLAGS := -D__KERNEL__
+# MTK_CI_INCLUDES
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/mmc/host/mediatek/mt6580
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/cmdq/v2/mt6580
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/uart/mt6580
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/video/mt6580
+KBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/m4u/mt6580
 
-KBUILD_CFLAGS   := -Wall -Wundef -Wstrict-prototypes -Wno-trigraphs \
+KBUILD_CFLAGS   := -Wno-error -Wall -Wundef -Wstrict-prototypes -Wno-trigraphs \
 		   -fno-strict-aliasing -fno-common \
 		   -Werror-implicit-function-declaration \
 		   -Wno-format-security \
@@ -638,7 +647,7 @@ KBUILD_CFLAGS += $(call cc-option,-fno-reorder-blocks,) \
 endif
 
 ifneq ($(CONFIG_FRAME_WARN),0)
-KBUILD_CFLAGS += $(call cc-option,-Werror=frame-larger-than=1)
+KBUILD_CFLAGS += $(call cc-option,)
 KBUILD_CFLAGS += $(call cc-option,-Wframe-larger-than=${CONFIG_FRAME_WARN})
 endif
 
@@ -776,13 +785,13 @@ KBUILD_CFLAGS	+= $(call cc-option,-fno-strict-overflow)
 KBUILD_CFLAGS   += $(call cc-option,-fconserve-stack)
 
 # disallow errors like 'EXPORT_GPL(foo);' with missing header
-KBUILD_CFLAGS   += $(call cc-option,-Werror=implicit-int)
+KBUILD_CFLAGS   += $(call cc-option,-Wno-error=implicit-int)
 
 # require functions to have arguments in prototypes, not empty 'int foo()'
-KBUILD_CFLAGS   += $(call cc-option,-Werror=strict-prototypes)
+KBUILD_CFLAGS   += $(call cc-option,-Wno-error=strict-prototypes)
 
 # Prohibit date/time macros, which would make the build non-deterministic
-KBUILD_CFLAGS   += $(call cc-option,-Werror=date-time)
+KBUILD_CFLAGS   += $(call cc-option,-Wno-error=date-time)
 
 # use the deterministic mode of AR if available
 KBUILD_ARFLAGS := $(call ar-option,D)

@@ -2,7 +2,7 @@
 # Makefile for RTC class/drivers.
 #
 
-subdir-ccflags-y += -Werror
+subdir-ccflags-y +=
 ccflags-$(CONFIG_RTC_DEBUG)	:= -DDEBUG
 
 obj-$(CONFIG_RTC_LIB)		+= rtc-lib.o

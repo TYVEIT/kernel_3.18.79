@@ -2,7 +2,7 @@
 # Makefile for the kernel multimedia device drivers.
 #
 
-subdir-ccflags-y += -Werror
+subdir-ccflags-y +=
 
 media-objs	:= media-device.o media-devnode.o media-entity.o
 

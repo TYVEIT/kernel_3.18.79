@@ -1,4 +1,4 @@
-# by nik-kst #subdir-ccflags-y += -Werror
+# by nik-kst #subdir-ccflags-y +=
 ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat/
 ccflags-y += -I$(srctree)/drivers/input/touchscreen/mediatek
 # In case the platform does NOT support this type of sensors

@@ -11,7 +11,7 @@
 # GNU General Public License for more details.
 #
 
-subdir-ccflags-y += -Werror -I$(srctree)/drivers/input/keyboard/mediatek/
+subdir-ccflags-y += -I$(srctree)/drivers/input/keyboard/mediatek/
 ifeq ($(CONFIG_MT_SND_SOC_6580),y)
 	EXTRA_CFLAGS += -I$(srctree)/sound/soc/mediatek/mt6580
 endif

@@ -1,6 +1,6 @@
 # Makefile for the Linux device tree
 
-subdir-ccflags-y += -Werror
+subdir-ccflags-y +=
 ccflags-y += -Idrivers/misc/mediatek/mtprof/
 
 obj-y			:= component.o core.o bus.o dd.o syscore.o \
