@@ -6,6 +6,7 @@ on:
     branches: [ main, master ]
     paths:
       - '.github/workflows/build-kernel.yml'
+      - '.github/scripts/**'
       - 'Makefile'
       - 'arch/**'
       - 'drivers/**'
@@ -67,31 +68,48 @@ jobs:
 
           # (5) extra MTK include roots required by subsystems that omit them in their own Makefile
           if ! grep -q 'MTK_CI_INCLUDES' Makefile; then
-            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a # MTK_CI_INCLUDES\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/mmc/host/mediatek/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/cmdq/v2/mt6580' Makefile
+            sed -i '/^KBUILD_CPPFLAGS := -D__KERNEL__/a # MTK_CI_INCLUDES\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/base/power/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/include\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/btcvsd\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/mmc/host/mediatek/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/cmdq/v2/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/uart/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/video/mt6580\nKBUILD_CPPFLAGS += -I$(srctree)/drivers/misc/mediatek/m4u/mt6580' Makefile
           fi
 
       - name: Configure (m502_defconfig)
         run: make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- m502_defconfig
 
-      - name: Build zImage
+      - name: Build zImage (keep-going, full log)
         env:
           KCFLAGS: -Wno-error
-        run: make -j"$(nproc)" ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- zImage
+        run: |
+          set -uo pipefail
+          set +e
+          # -k : keep compiling after an error so we can enumerate ALL broken files
+          make -k -j"$(nproc)" ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- zImage \
+            2>&1 | tee build.log
+          build_rc=${PIPESTATUS[0]}
+          set -e
+          echo "build exit code: $build_rc"
+          python3 .github/scripts/report_problems.py build.log || true
+          exit $build_rc
 
       - name: Inspect result
+        if: success()
         run: |
           ls -lh arch/arm/boot/zImage
           file arch/arm/boot/zImage
 
       - name: Upload zImage
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: zImage-m502-${{ github.sha }}
           path: arch/arm/boot/zImage
           if-no-files-found: error
 
-      - name: Build log on failure
-        if: failure()
-        run: |
-          echo "===== last 200 lines of any *.log ====="
-          find . -name '*.log' -maxdepth 3 -print -exec tail -n 50 {} \; 2>/dev/null || true
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-${{ github.sha }}
+          path: |
+            build.log
+            problem-files.txt
+            build-errors.txt
+          if-no-files-found: ignore
