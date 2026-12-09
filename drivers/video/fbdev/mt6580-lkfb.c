@@ -133,6 +133,7 @@ static int lkfb_probe(struct platform_device *pdev)
 	void __iomem *ovl, *rdma, *dsi;
 	u32 src, roi, cfg = 0, addr = 0, pitch = 0, size = 0, offset = 0;
 	u32 mode, fmt, layer, enable;
+	u32 width, height;
 	bool swap;
 	int ret, len;
 
@@ -208,7 +209,12 @@ static int lkfb_probe(struct platform_device *pdev)
 		fmt = FIELD_GET(GENMASK(15, 12), cfg);
 		swap = cfg & BIT(24);
 	}
-	if (size != (480 | (800 << 16)) || pitch > 4096)
+	/* Derive the live panel geometry from LK's scanout registers. The stock
+	 * driver hard-coded 480x800 (WT6580 WE N); other MT6580 panels such as
+	 * the axs15231b 240x1020 differ, so accept any sane geometry here. */
+	width = size & 0xffff;
+	height = size >> 16;
+	if (width < 16 || width > 4096 || height < 16 || height > 4096 || pitch > 4096)
 		goto unsupported;
 	np = of_parse_phandle(dev->of_node, "memory-region", 0);
 	if (!np)
@@ -218,13 +224,13 @@ static int lkfb_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	/* Reject DMA/IOMMU addresses outside the known physical LK allocation. */
-	if (addr < ram.start || (u64)addr + (u64)pitch * 800 > (u64)ram.end + 1)
+	if (addr < ram.start || (u64)addr + (u64)pitch * height > (u64)ram.end + 1)
 		goto unsupported;
 	info = framebuffer_alloc(0, dev);
 	if (!info)
 		return -ENOMEM;
 	ret = lkfb_format(&info->var, fmt, swap);
-	if (ret || pitch < 480 * info->var.bits_per_pixel / 8) {
+	if (ret || pitch < width * info->var.bits_per_pixel / 8) {
 		framebuffer_release(info);
 		goto unsupported;
 	}
@@ -232,10 +238,10 @@ static int lkfb_probe(struct platform_device *pdev)
 	info->fix.type = FB_TYPE_PACKED_PIXELS;
 	info->fix.visual = FB_VISUAL_TRUECOLOR;
 	info->fix.smem_start = addr;
-	info->fix.smem_len = pitch * 800;
+	info->fix.smem_len = pitch * height;
 	info->fix.line_length = pitch;
-	info->var.xres = info->var.xres_virtual = 480;
-	info->var.yres = info->var.yres_virtual = 800;
+	info->var.xres = info->var.xres_virtual = width;
+	info->var.yres = info->var.yres_virtual = height;
 	info->var.width = info->var.height = -1;
 	info->fbops = &lkfb_ops;
 	info->pseudo_palette = fb->palette;
@@ -253,9 +259,9 @@ static int lkfb_probe(struct platform_device *pdev)
 	fb->info = info;
 	scnprintf(fb->state + len, sizeof(fb->state) - len,
 		  "fb%d: %ux%u-%u addr=%08x pitch=%u fmt=%u swap=%u\n",
-		  info->node, 480, 800, info->var.bits_per_pixel, addr, pitch, fmt, swap);
+		  info->node, width, height, info->var.bits_per_pixel, addr, pitch, fmt, swap);
 	dev_info(dev, "fb%d: inherited %ux%u-%u at %08x pitch=%u fmt=%u swap=%u\n",
-		info->node, 480, 800, info->var.bits_per_pixel, addr, pitch, fmt, swap);
+		info->node, width, height, info->var.bits_per_pixel, addr, pitch, fmt, swap);
 	return 0;
 
 unsupported:
