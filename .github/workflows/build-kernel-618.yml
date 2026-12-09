@@ -1,0 +1,101 @@
+name: Build MT6580 6.18 kernel (Q5 Plus 2)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ kernel-6.18 ]
+    paths:
+      - '.github/workflows/build-kernel-618.yml'
+      - '.github/boot/**'
+      - 'tools/wt6580/pack_boot.py'
+      - 'Makefile'
+      - 'arch/**'
+      - 'drivers/**'
+      - 'include/**'
+      - 'kernel/**'
+      - 'mm/**'
+      - 'fs/**'
+      - 'scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabi \
+            bc bison flex libssl-dev libelf-dev \
+            device-tree-compiler cpio python3 xz-utils zstd
+          arm-linux-gnueabi-gcc --version | head -n 1
+
+      - name: Configure (q5plus2_defconfig)
+        run: |
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- q5plus2_defconfig
+
+      - name: Build zImage + DTBs
+        env:
+          KCFLAGS: -Wno-error
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- \
+            zImage dtbs 2>&1 | tee build.log
+
+      - name: Append board DTB to zImage
+        run: |
+          DTB=arch/arm/boot/dts/mediatek/mt6580-q5plus2.dtb
+          test -f "$DTB" || { echo "missing $DTB"; exit 1; }
+          cat arch/arm/boot/zImage "$DTB" > zImage-dtb
+          ls -lh arch/arm/boot/zImage "$DTB" zImage-dtb
+          file zImage-dtb
+
+      - name: Pack flashable boot.img
+        run: |
+          python3 tools/wt6580/pack_boot.py \
+            --stock  .github/boot/BOOT.img \
+            --kernel zImage-dtb \
+            --ramdisk .github/boot/ramdisk.gz \
+            --output boot_618.img
+          ls -lh boot_618.img
+          file boot_618.img
+
+      - name: Upload zImage-dtb
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zImage-dtb-618-${{ github.sha }}
+          path: zImage-dtb
+          if-no-files-found: error
+
+      - name: Upload boot.img
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-img-618-${{ github.sha }}
+          path: boot_618.img
+          if-no-files-found: error
+
+      - name: Upload board DTB
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dtb-618-${{ github.sha }}
+          path: arch/arm/boot/dts/mediatek/mt6580-q5plus2.dtb
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-618-${{ github.sha }}
+          path: build.log
+          if-no-files-found: ignore
