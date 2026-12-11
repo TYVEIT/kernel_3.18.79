@@ -66,13 +66,40 @@ jobs:
           ls -lh arch/arm/boot/zImage
           file arch/arm/boot/zImage
 
+      # MTK 3.18 requires an appended board DTB (defconfig:
+      # CONFIG_BUILD_ARM_APPENDED_DTB_IMAGE=y, ...NAMES="mt6580"). Booting a
+      # bare zImage hangs at the MTK logo because the kernel cannot find its
+      # board description. The closed-source DTS is not registered in the dts
+      # Makefile, so compile it explicitly and append it here.
+      - name: Build board DTB and append to zImage
+        if: success()
+        run: |
+          set -euo pipefail
+          DTS=arch/arm/boot/dts/mt6580_closed.dts
+          DTB=arch/arm/boot/dts/mt6580.dtb
+          test -f "$DTS" || { echo "missing $DTS"; exit 1; }
+          # 1066 unit_address_vs_reg warnings are expected from decompiled DTS.
+          dtc -I dts -O dtb -o "$DTB" "$DTS" 2> dtc-warnings.log
+          echo "dtc warnings: $(grep -c Warning dtc-warnings.log || true)"
+          cat arch/arm/boot/zImage "$DTB" > arch/arm/boot/zImage-dtb
+          python3 - <<'PY'
+          import struct
+          d = open('arch/arm/boot/zImage-dtb', 'rb').read()
+          start, end = struct.unpack_from('<II', d, 0x28)
+          assert d[0x24:0x28] == b'\x18\x28\x6f\x01', 'bad zImage magic'
+          assert d[end:end+4] == b'\xd0\x0d\xfe\xed', 'appended DTB magic missing'
+          assert len(d) <= 5670568, f'kernel too large for stock slot: {len(d)}'
+          print(f'zImage-dtb OK: {len(d)} bytes, DTB magic verified')
+          PY
+          ls -lh arch/arm/boot/zImage-dtb
+
       - name: Pack boot.img
         if: success()
         run: |
           python3 .github/scripts/mkbootimg_repack.py \
             .github/boot/boot_header.bin \
             .github/boot/ramdisk.gz \
-            arch/arm/boot/zImage \
+            arch/arm/boot/zImage-dtb \
             boot.img 16777216
           ls -lh boot.img
           file boot.img
@@ -83,6 +110,14 @@ jobs:
         with:
           name: zImage-closed-port-${{ github.sha }}
           path: arch/arm/boot/zImage
+          if-no-files-found: error
+
+      - name: Upload zImage-dtb
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zImage-dtb-closed-port-${{ github.sha }}
+          path: arch/arm/boot/zImage-dtb
           if-no-files-found: error
 
       - name: Upload boot.img
@@ -100,6 +135,7 @@ jobs:
           name: build-diagnostics-${{ github.sha }}
           path: |
             build.log
+            dtc-warnings.log
             problem-files.txt
             build-errors.txt
           if-no-files-found: ignore
