@@ -156,6 +156,7 @@ obj-$(CONFIG_MTK_BTCVSD) += btcvsd/
 obj-$(CONFIG_MTK_MTD_NAND) += nand/
 obj-$(CONFIG_MTK_DUM_CHAR) += dum-char/
 obj-$(CONFIG_MTK_DYNAMIC_BOOST) += dynamic_boost/
+obj-$(CONFIG_MTK_CACHE_LOGDUMP) += cache_logdump/
 
 obj-$(CONFIG_MTK_DISPLAY_120HZ_SUPPORT)	+= rrc/
 obj-$(CONFIG_MTK_USB2JTAG_SUPPORT) += usb2jtag/

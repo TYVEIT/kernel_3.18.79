@@ -2552,6 +2552,48 @@ int get_emmc_dump_status(void)
 	return partition_ready_flag;
 }
 
+/* cache_log_raw_write(): raw-write a 512-byte-multiple buffer into the
+ * CACHE partition at a byte offset from that partition's start.
+ * This bypasses card_dump_func_write()'s hard-wired expdb region so the
+ * kernel log can be dumped entirely in kernel context (no userspace).
+ */
+static int cache_dump_force;
+int cache_log_raw_write(unsigned char *buf, unsigned int len,
+			unsigned long long offset)
+{
+	struct hd_struct *lp_hd_struct = NULL;
+	sector_t start_sect;
+	unsigned int l_addr;
+	int ret = -1;
+
+	if (!buf || !len || (len % 512))
+		return -1;
+
+	lp_hd_struct = get_part("cache");
+	if (unlikely(!lp_hd_struct)) {
+		pr_err("cache_log_raw_write: no cache partition yet\n");
+		return -1;
+	}
+	start_sect = lp_hd_struct->start_sect;
+	put_part(lp_hd_struct);
+
+	if (start_sect == (sector_t) (-1))
+		return -1;
+
+	if (cache_dump_force == 0) {
+		simp_init_emmc();
+		cache_dump_force = 1;
+	}
+
+	l_addr = (unsigned int)(start_sect + (offset >> 9));
+	if (simp_mmc_multi_write(pmmc_boot_host, l_addr, buf, len / 512))
+		return -1;
+
+	ret = 0;
+	return ret;
+}
+EXPORT_SYMBOL(cache_log_raw_write);
+
 
 static void get_emmc_dump_info(struct work_struct *work)
 {

@@ -1,0 +1,9 @@
+config MTK_CACHE_LOGDUMP
+	bool "Dump kernel log (ram_console) into CACHE partition"
+	depends on MTK_RAM_CONSOLE && MMC_MTK
+	default n
+	help
+	  Periodically snapshot the MTK ram_console buffer in DRAM and raw-write
+	  it into the CACHE partition at a fixed offset (1 MiB).  Useful when
+	  userspace/recovery is unavailable and dmesg must be recovered from a
+	  boot hang via the MTK flash tool readback.
