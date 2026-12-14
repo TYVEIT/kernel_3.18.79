@@ -11,6 +11,17 @@
     #size-cells = <0x2>;
     chosen {
         bootargs = "console=tty0 console=ttyMT0,921600n1 root=/dev/ram initrd=0x84000000,0x400000 loglevel=8";
+        /*
+         * The LK bootloader loads the boot.img ramdisk at 0x84000000 and
+         * passes its location via ATAG_INITRD2.  However this kernel is
+         * booted via the appended DTB (setup_machine_fdt() succeeds), so
+         * initrd_start is taken from the DT chosen node instead.  Without
+         * these two properties DT boot leaves initrd_start=0 -> empty
+         * rootfs -> no /init -> hang at logo.  Match the stock bootargs
+         * "initrd=0x84000000,0x400000" so both boot paths find the ramdisk.
+         */
+        linux,initrd-start = <0x84000000>;
+        linux,initrd-end = <0x84400000>;
         linux,phandle = <0x1E>;
         phandle = <0x1E>;
     };
