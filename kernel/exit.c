@@ -966,12 +966,10 @@ eligible_child(struct wait_opts *wo, bool ptrace, struct task_struct *p)
 	return 1;
 }
 
-static int wait_diag_count(void)
-{
-	static atomic_t count = ATOMIC_INIT(0);
-
-	return atomic_inc_return(&count);
-}
+static atomic_t wait_diag_odd = ATOMIC_INIT(0);
+static atomic_t wait_diag_norelease = ATOMIC_INIT(0);
+static atomic_t wait_diag_waitid = ATOMIC_INIT(0);
+static atomic_t wait_diag_wait4 = ATOMIC_INIT(0);
 
 static int wait_noreap_copyout(struct wait_opts *wo, struct task_struct *p,
 				pid_t pid, uid_t uid, int why, int status)
@@ -1026,7 +1024,8 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 		 * signal (status > 64) makes Android init's SIGCHLD reaper
 		 * spin forever. Log who the task is to find the source.
 		 */
-		if (unlikely((exit_code & 0x7f) > 64) && wait_diag_count() < 4)
+		if (unlikely((exit_code & 0x7f) > 64) &&
+		    atomic_inc_return(&wait_diag_odd) < 4)
 			pr_err("waitid WNOWAIT odd zombie: pid=%d tgid=%d comm=%s exit_code=0x%x exit_signal=%d state=0x%lx flags=0x%x ptrace=%d parent=%d real_parent=%d group_exit_code=0x%x sig_flags=0x%x group_leader=%d\n",
 			       pid, p->tgid, p->comm, exit_code, p->exit_signal,
 			       p->state, p->flags, p->ptrace,
@@ -1166,7 +1165,7 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 	}
 	if (state == EXIT_DEAD) {
 		release_task(p);
-	} else if (wait_diag_count() < 8) {
+	} else if (atomic_inc_return(&wait_diag_norelease) < 8) {
 		/* Diagnostic: wait4() returned the pid but the zombie was not
 		 * released, so the next waitid()/waitpid() sees it again.
 		 */
@@ -1642,7 +1641,7 @@ SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, struct siginfo __user *,
 	}
 
 	/* Diagnostic: trace what pid 1 actually gets back from waitid(). */
-	if (current->pid == 1 && wait_diag_count() < 32) {
+	if (current->pid == 1 && atomic_inc_return(&wait_diag_waitid) < 32) {
 		struct siginfo si;
 
 		if (infop && !copy_from_user(&si, infop, sizeof(si)))
@@ -1693,7 +1692,7 @@ SYSCALL_DEFINE4(wait4, pid_t, upid, int __user *, stat_addr,
 	put_pid(pid);
 
 	/* Diagnostic: trace what pid 1 actually gets back from wait4(). */
-	if (current->pid == 1 && wait_diag_count() < 32) {
+	if (current->pid == 1 && atomic_inc_return(&wait_diag_wait4) < 32) {
 		int st = -1;
 
 		if (stat_addr)
