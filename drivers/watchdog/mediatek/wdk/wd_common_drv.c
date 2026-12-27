@@ -58,6 +58,7 @@
 #define	MRDUMP_EINTRST		1
 #define PROC_WK "wdk"
 #define	PROC_MRDUMP_RST	"mrdump_rst"
+#define PROC_WDT_TEST	"wdt_reset_test"
 
 __weak void mtk_wdt_cpu_callback(struct task_struct *wk_tsk, unsigned long action, int hotcpu, int kicker_init)
 {
@@ -80,7 +81,7 @@ static char wk_tsk_buf[128] = { 0 };
 static unsigned long kick_bit;
 static unsigned long rtc_update;
 
-enum ext_wdt_mode g_wk_wdt_mode = WDT_DUAL_MODE;
+enum ext_wdt_mode g_wk_wdt_mode = WDT_HW_REBOOT_ONLY_MODE;
 static struct wd_api *g_wd_api;
 static int g_kinterval = -1;
 static int g_timeout = -1;
@@ -186,22 +187,13 @@ static ssize_t wk_proc_cmd_write(struct file *file, const char *buf, size_t coun
 	g_kinterval = kinterval;
 
 	g_wk_wdt_mode = mode;
-	if (1 == mode) {
-		/* irq mode only useful to 75 */
-		mtk_wdt_swsysret_config(0x20000000, 1);
-		pr_debug("[WDK] use irq mod\n");
-	} else if (0 == mode) {
-		/* reboot mode only useful to 75 */
-		mtk_wdt_swsysret_config(0x20000000, 0);
-		pr_debug("[WDK] use reboot mod\n");
-	} else if (2 == mode)
-		my_wd_api->wd_set_mode(WDT_IRQ_ONLY_MODE);
-	else
-		pr_debug("[WDK] mode err\n");
-
+	/* Always keep the hardware in hard-reset mode; the mode argument only
+	 * selects how fast /proc/wdk reports back.  g_need_config makes the
+	 * kicker re-apply hard-reset mode + the requested timeout on its next
+	 * wakeup.
+	 */
 	g_timeout = timeout;
-	if (mode != 2)
-		g_need_config = 1;
+	g_need_config = 1;
 
 	spin_unlock(&lock);
 
@@ -375,6 +367,43 @@ unsigned int wk_check_kick_bit(void)
 	return cpus_kick_bit;
 }
 
+static ssize_t wdt_reset_test_write(struct file *file, const char *buf,
+				    size_t count, loff_t *data)
+{
+	struct wd_api *my_wd_api = NULL;
+	char cmd[16];
+	int enable = 0;
+
+	if (count == 0 || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, buf, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	if (sscanf(cmd, "%d", &enable) != 1 || enable != 1)
+		return -EINVAL;
+	if (get_wd_api(&my_wd_api))
+		return -ENODEV;
+
+	/* Stop the per-CPU kicker threads but keep the watchdog enabled. */
+	spin_lock(&lock);
+	g_enable = 0;
+	g_kinterval = 5;
+	g_timeout = 5;
+	spin_unlock(&lock);
+
+	/* Re-arm in hard-reset mode with a short timeout and let it expire. */
+	my_wd_api->wd_config(WDT_HW_REBOOT_ONLY_MODE, 5);
+	my_wd_api->wd_restart(WD_TYPE_NOLOCK);
+
+	pr_emerg("[WDK] wdt_reset_test: kicker stopped, expect chip reset in ~5s\n");
+	return count;
+}
+
+static const struct file_operations wdt_reset_test_fops = {
+	.owner = THIS_MODULE,
+	.write = wdt_reset_test_write,
+};
+
 static const struct file_operations wk_proc_cmd_fops = {
 	.owner = THIS_MODULE,
 	.open = wk_proc_cmd_open,
@@ -405,6 +434,10 @@ int wk_proc_init(void)
 	if (!de)
 		pr_debug("[wk_proc_init]: create /proc/mrdump_rst failed\n");
 
+	de = proc_create(PROC_WDT_TEST, 0660, NULL, &wdt_reset_test_fops);
+	if (!de)
+		pr_debug("[wk_proc_init]: create /proc/wdt_reset_test failed\n");
+
 	pr_debug("[WDK] Initialize proc\n");
 
 /* de->read_proc = wk_proc_cmd_read; */
@@ -418,6 +451,7 @@ void wk_proc_exit(void)
 {
 
 	remove_proc_entry(PROC_WK, NULL);
+	remove_proc_entry(PROC_WDT_TEST, NULL);
 
 }
 
@@ -471,7 +505,7 @@ static int kwdt_thread(void *arg)
 		if (loc_wk_wdt && loc_wk_wdt->ready && g_enable) {
 			if (loc_need_config) {
 				/* daul  mode */
-				loc_wk_wdt->wd_config(WDT_DUAL_MODE, loc_timeout);
+				loc_wk_wdt->wd_config(WDT_HW_REBOOT_ONLY_MODE, loc_timeout);
 				spin_lock(&lock);
 				g_need_config = 0;
 				spin_unlock(&lock);

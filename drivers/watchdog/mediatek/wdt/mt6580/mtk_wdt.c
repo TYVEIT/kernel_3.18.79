@@ -197,8 +197,8 @@ int mtk_wdt_enable(enum wk_wdt_en en)
 int mtk_wdt_confirm_hwreboot(void)
 {
 	/* aee need confirm wd can hw reboot */
-	/* pr_debug("mtk_wdt_probe : Initialize to dual mode\n"); */
-	mtk_wdt_mode_config(TRUE, TRUE, TRUE, FALSE, TRUE);
+	/* hard-reset mode: timeout asserts reset directly, no IRQ/FIQ needed */
+	mtk_wdt_mode_config(FALSE, FALSE, TRUE, FALSE, TRUE);
 	return 0;
 }
 
@@ -522,7 +522,7 @@ static void wdt_report_info(void)
 
 
 #ifdef CONFIG_FIQ_GLUE
-static void wdt_fiq(void *arg, void *regs, void *svc_sp)
+static void __maybe_unused wdt_fiq(void *arg, void *regs, void *svc_sp)
 {
 	unsigned int wdt_mode_val;
 	struct wd_api *wd_api = NULL;
@@ -594,33 +594,20 @@ static int mtk_wdt_probe(struct platform_device *dev)
 #endif
 #ifndef __USING_DUMMY_WDT_DRV__	/* FPGA will set this flag */
 
-#ifndef CONFIG_FIQ_GLUE
-	pr_debug("******** MTK WDT register irq ********\n");
-	ret =
-	    request_irq(AP_RGU_WDT_IRQ_ID, (irq_handler_t) mtk_wdt_isr, IRQF_TRIGGER_FALLING,
-			"mt_wdt", NULL);
-#else
-#ifdef CONFIG_TRUSTY_WDT_FIQ_ARMV7_SUPPORT
-	{
-
-	pr_debug("******** MTK WDT register trusty fiq ********\n");
-	ret = request_trusty_fiq(NULL, AP_RGU_WDT_IRQ_ID, wdt_fiq, IRQF_TRIGGER_FALLING, NULL);
-	if (ret) {
-		pr_err("mtk_wdt_probe: smc for request trusty fiq failed\n");
-		BUG_ON(1);
-	}
-	}
-#else
-	pr_debug("******** MTK WDT register fiq ********\n");
-	ret = request_fiq(AP_RGU_WDT_IRQ_ID, wdt_fiq, IRQF_TRIGGER_FALLING, NULL);
-#endif
-#endif
-
-	if (ret != 0) {
-		pr_err("mtk_wdt_probe : failed to request irq (%d)\n", ret);
-		return ret;
-	}
-	pr_debug("mtk_wdt_probe : Success to request irq\n");
+	/*
+	 * The watchdog is armed in hard-reset mode (MTK_WDT_MODE_IRQ and
+	 * MTK_WDT_MODE_DUAL_MODE cleared), so a timeout asserts the chip
+	 * reset signal directly and never needs an IRQ/FIQ handler.
+	 *
+	 * Do not hook the WDT interrupt to FIQ/AEE here: the dual-mode FIQ
+	 * path kicks the watchdog again inside aee_wdt_irq_info() and then
+	 * relies on the exception/panic machinery to reboot.  If that path
+	 * stalls (or FIQ is not routed) the watchdog keeps being re-armed
+	 * and the device never resets.  A standalone hardware reset is what
+	 * we want for post-hang log capture.
+	 */
+	ret = 0;
+	pr_debug("mtk_wdt_probe : hard reset mode, no irq/fiq requested\n");
 
 
 	/* Set timeout vale and restart counter */
@@ -645,9 +632,9 @@ static int mtk_wdt_probe(struct platform_device *dev)
 #define MAGIC_NUM_MASK		(0x3)
 
 
-#ifdef CONFIG_MTK_WD_KICKER	/* Initialize to dual mode */
-	pr_debug("mtk_wdt_probe : Initialize to dual mode\n");
-	mtk_wdt_mode_config(TRUE, TRUE, TRUE, FALSE, TRUE);
+#ifdef CONFIG_MTK_WD_KICKER	/* Initialize to hard reset mode */
+	pr_debug("mtk_wdt_probe : Initialize to hard reset mode\n");
+	mtk_wdt_mode_config(FALSE, FALSE, TRUE, FALSE, TRUE);
 #else				/* Initialize to disable wdt */
 	pr_debug("mtk_wdt_probe : Initialize to disable wdt\n");
 	mtk_wdt_mode_config(FALSE, FALSE, TRUE, FALSE, FALSE);
@@ -697,7 +684,7 @@ void mtk_wd_suspend(void)
 {
 	/* mtk_wdt_ModeSelection(KAL_FALSE, KAL_FALSE, KAL_FALSE); */
 	/* en debug, dis irq, dis ext, low pol, dis wdt */
-	mtk_wdt_mode_config(TRUE, TRUE, TRUE, FALSE, FALSE);
+	mtk_wdt_mode_config(FALSE, FALSE, TRUE, FALSE, FALSE);
 
 	mtk_wdt_restart(WD_TYPE_NORMAL);
 
@@ -710,7 +697,7 @@ void mtk_wd_resume(void)
 
 	if (g_wdt_enable == 1) {
 		mtk_wdt_set_time_out_value(g_last_time_time_out_value);
-		mtk_wdt_mode_config(TRUE, TRUE, TRUE, FALSE, TRUE);
+		mtk_wdt_mode_config(FALSE, FALSE, TRUE, FALSE, TRUE);
 		mtk_wdt_restart(WD_TYPE_NORMAL);
 	}
 

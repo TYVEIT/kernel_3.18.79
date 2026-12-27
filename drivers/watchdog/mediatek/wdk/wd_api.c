@@ -134,7 +134,8 @@ static int wd_sw_reset(int type)
 static int mtk_wk_wdt_config(enum ext_wdt_mode mode, int timeout_val)
 {
 
-	mtk_wdt_mode_config(TRUE, TRUE, TRUE, FALSE, TRUE);
+	/* hard reset only: a timeout must assert reset directly */
+	mtk_wdt_mode_config(FALSE, FALSE, TRUE, FALSE, TRUE);
 	mtk_wdt_set_time_out_value(timeout_val);
 #ifdef	CONFIG_LOCAL_WDT
 	mpcore_wk_wdt_config(0, 0, timeout_val - 5);	/* local 25s time out */
@@ -175,8 +176,9 @@ static int set_mode(enum ext_wdt_mode mode)
 		break;
 
 	case WDT_IRQ_ONLY_MODE:
-		pr_debug("wd set only irq mode for debug\n");
-		mtk_wdt_mode_config(FALSE, TRUE, TRUE, FALSE, TRUE);
+		/* keep hard reset mode: never switch the WDT to IRQ-only */
+		pr_debug("wd set_mode ignored, keeping hard reset mode\n");
+		mtk_wdt_mode_config(FALSE, FALSE, TRUE, FALSE, TRUE);
 		break;
 	}
 
