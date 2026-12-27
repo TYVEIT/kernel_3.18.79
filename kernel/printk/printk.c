@@ -721,6 +721,89 @@ struct devkmsg_user {
 	char buf[8192];
 };
 
+/*
+ * /dev/kmsg flood guard.
+ *
+ * A runaway task that re-logs the same record tens of thousands of times per
+ * second fills the 64 KiB pstore/console buffer in ~40 ms and wipes out the
+ * messages that explain the failure.  Throttle identical records from the
+ * same task group so the log before the storm survives; other messages are
+ * never affected.  A sustained storm is made fatal as well so the board
+ * resets and the preserved log can be collected (pass kmsg_flood_panic=0 on
+ * the kernel command line to disable the panic).
+ */
+#define KMSG_FLOOD_WINDOW	HZ
+#define KMSG_FLOOD_MAX		8
+#define KMSG_FLOOD_PANIC_SECS	2
+
+static int kmsg_flood_panic = 1;
+core_param(kmsg_flood_panic, kmsg_flood_panic, int, 0644);
+
+struct kmsg_flood_state {
+	pid_t tgid;
+	u32 hash;
+	unsigned long window;
+	unsigned long flood_since;
+	unsigned int count;
+	unsigned int suppressed;
+};
+
+static DEFINE_SPINLOCK(kmsg_flood_lock);
+static struct kmsg_flood_state kmsg_flood;
+
+static bool kmsg_flood_check(const char *line, size_t len)
+{
+	struct kmsg_flood_state *st = &kmsg_flood;
+	unsigned long now = jiffies;
+	pid_t tgid = current->tgid;
+	u32 hash = 2166136261u;
+	unsigned int suppressed = 0;
+	bool first_drop = false, drop = false, die = false;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		hash ^= (u8)line[i];
+		hash *= 16777619u;
+	}
+
+	spin_lock(&kmsg_flood_lock);
+	if (st->tgid != tgid || st->hash != hash) {
+		suppressed = st->suppressed;
+		st->tgid = tgid;
+		st->hash = hash;
+		st->window = now;
+		st->flood_since = 0;
+		st->count = 0;
+		st->suppressed = 0;
+	} else if (time_after_eq(now, st->window + KMSG_FLOOD_WINDOW)) {
+		st->window = now;
+		st->count = 0;
+	}
+	st->count++;
+	if (st->count > KMSG_FLOOD_MAX) {
+		if (!st->flood_since)
+			st->flood_since = now;
+		st->suppressed++;
+		drop = true;
+		first_drop = (st->suppressed == 1);
+		if (kmsg_flood_panic &&
+		    time_after(now, st->flood_since + KMSG_FLOOD_PANIC_SECS * HZ))
+			die = true;
+	}
+	spin_unlock(&kmsg_flood_lock);
+
+	if (suppressed)
+		pr_info("kmsg flood guard: suppressed %u repeated records\n",
+			suppressed);
+	if (drop && first_drop)
+		pr_warn("kmsg flood guard: suppressing repeated records from %s[%d]: %.64s\n",
+			current->comm, tgid, line);
+	if (die)
+		panic("kmsg flood guard: %s[%d] stuck logging the same message",
+		      current->comm, tgid);
+	return drop;
+}
+
 static ssize_t devkmsg_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	char *buf, *line;
@@ -766,7 +849,8 @@ static ssize_t devkmsg_write(struct kiocb *iocb, struct iov_iter *from)
 		}
 	}
 
-	printk_emit(facility, level, NULL, 0, "%s", line);
+	if (!kmsg_flood_check(line, len))
+		printk_emit(facility, level, NULL, 0, "%s", line);
 	kfree(buf);
 	return ret;
 }
