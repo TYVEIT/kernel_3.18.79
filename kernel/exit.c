@@ -1641,6 +1641,19 @@ SYSCALL_DEFINE5(waitid, int, which, pid_t, upid, struct siginfo __user *,
 			ret = put_user(0, &infop->si_status);
 	}
 
+	/* Diagnostic: trace what pid 1 actually gets back from waitid(). */
+	if (current->pid == 1 && wait_diag_count() < 32) {
+		struct siginfo si;
+
+		if (infop && !copy_from_user(&si, infop, sizeof(si)))
+			pr_err("waitid(p1): opts=0x%x ret=%ld signo=%d code=%d pid=%d status=%d\n",
+			       options, ret, si.si_signo, si.si_code,
+			       si.si_pid, si.si_status);
+		else
+			pr_err("waitid(p1): opts=0x%x ret=%ld infop=%p copyfail\n",
+			       options, ret, infop);
+	}
+
 	put_pid(pid);
 	return ret;
 }
@@ -1678,6 +1691,16 @@ SYSCALL_DEFINE4(wait4, pid_t, upid, int __user *, stat_addr,
 	wo.wo_rusage	= ru;
 	ret = do_wait(&wo);
 	put_pid(pid);
+
+	/* Diagnostic: trace what pid 1 actually gets back from wait4(). */
+	if (current->pid == 1 && wait_diag_count() < 32) {
+		int st = -1;
+
+		if (stat_addr)
+			get_user(st, stat_addr);
+		pr_err("wait4(p1): upid=%d opts=0x%x ret=%ld status=0x%x\n",
+		       upid, options, ret, st);
+	}
 
 	return ret;
 }
