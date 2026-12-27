@@ -28,9 +28,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install toolchain and build deps
+        # apt downloads occasionally stall on the Azure mirror; fail fast and
+        # retry each request instead of hanging for the whole job timeout.
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          set -euxo pipefail
+          APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Connect::Timeout=15"
+          sudo apt-get $APT_OPTS update
+          sudo apt-get $APT_OPTS install -y --no-install-recommends \
             gcc-arm-linux-gnueabi \
             bc bison flex libssl-dev \
             device-tree-compiler cpio python3 xz-utils zstd
