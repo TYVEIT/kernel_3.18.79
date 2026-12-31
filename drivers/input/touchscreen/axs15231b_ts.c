@@ -133,11 +133,10 @@ static void axs_poll_work(struct work_struct *work)
 
 	ret = axs_read_point(ts, &x, &y, &down);
 	if (ret) {
-		if (++ts->err_streak >= AXS_MAX_I2C_ERRORS) {
-			pr_warn("axs15231b_ts: i2c-%d addr 0x%02x no response (%d), stop polling\n",
+		if (++ts->err_streak == 1)
+			pr_warn("axs15231b_ts: i2c-%d addr 0x%02x read error %d, retrying slowly\n",
 				ts->client->adapter->nr, ts->client->addr, ret);
-			return;
-		}
+		ts->cand_cnt = 0;
 		goto resched;
 	}
 	ts->err_streak = 0;
@@ -184,7 +183,10 @@ static void axs_poll_work(struct work_struct *work)
 	}
 
 resched:
-	schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
+	if (ts->err_streak >= AXS_MAX_I2C_ERRORS)
+		schedule_delayed_work(&ts->work, msecs_to_jiffies(200));
+	else
+		schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
 }
 
 static int axs_ts_probe(struct i2c_client *client,
@@ -222,21 +224,11 @@ static int axs_ts_probe(struct i2c_client *client,
 				client->adapter->nr, err);
 			goto err_free;
 		}
-		/* An all-zero reply means the bus floats high with no chip
-		 * answering; do not start polling on such an adapter. */
-		{
-			int i, nonzero = 0;
-
-			for (i = 0; i < AXS_READ_LEN; i++)
-				nonzero |= ts->last_raw[i];
-			if (!nonzero) {
-				dev_dbg(&client->dev, "axs15231b_ts: all-zero reply on i2c-%d\n",
-					client->adapter->nr);
-				goto err_free;
-			}
-		}
-		pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered (down=%d)\n",
-			client->adapter->nr, client->addr, down);
+		/* An all-zero reply is a valid "no touch" frame, so it must not
+		 * reject the adapter. */
+		pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered (down=%d) raw=%*ph\n",
+			client->adapter->nr, client->addr, down,
+			AXS_READ_LEN, ts->last_raw);
 	}
 
 	input->name = "axs15231b_ts";
