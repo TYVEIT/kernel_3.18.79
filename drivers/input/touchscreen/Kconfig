@@ -11,6 +11,14 @@ menuconfig INPUT_TOUCHSCREEN
 
 if INPUT_TOUCHSCREEN
 
+config TOUCHSCREEN_AXS15231B
+	bool "AXS15231B I2C touchscreen"
+	depends on I2C
+	default n
+	help
+	  Say Y here for the AXS15231B capacitive touch controller used on
+	  MT6580 boards with axs15231b LCM panels (I2C address 0x3b, 240x1020).
+
 config OF_TOUCHSCREEN
 	def_tristate INPUT
 	depends on INPUT && OF

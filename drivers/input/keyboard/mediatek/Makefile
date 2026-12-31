@@ -15,6 +15,7 @@ subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat/$(CONFIG_
 subdir-ccflags-y += -I$(srctree)/drivers/input/keyboard/mediatek/$(CONFIG_MTK_PLATFORM)/
 subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/
 obj-$(CONFIG_KEYBOARD_MTK) := kpd.o
+obj-$(CONFIG_GPIO_KPD) += gpio_kpd.o
 
 obj-y += $(subst ",,$(CONFIG_MTK_PLATFORM))/
 

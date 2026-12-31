@@ -685,4 +685,13 @@ config KEYBOARD_MTK_PMIC
 	  To compile this driver as a module, choose M here: the
 	  module will be called pmic-keys.
 
+config GPIO_KPD
+	bool "MediaTek GPIO EINT power key"
+	depends on OF && GPIOLIB
+	default n
+	help
+	  Say Y here to handle the "mediatek, gpio-kpd-eint" DTS node
+	  (EINT 17) as KEY_POWER with wakeup support.  This replaces the
+	  vendor closed-source CONFIG_GPIO_KPD driver.
+
 endif

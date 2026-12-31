@@ -1,0 +1,249 @@
+/*
+ * axs15231b_ts.c - minimal AXS15231B I2C touchscreen driver
+ *
+ * The stock closed-source kernel used CONFIG_TOUCHSCREEN_AXS_DRIVER ("axs_ts",
+ * V2.1.6).  Its I2C slave address (0x3B) was recovered from the stock kernel
+ * image; the protocol matches the published AXS15231B command set:
+ *   write {0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x08}
+ *   read  8 bytes: [0]=gesture/0 if touched, [1]=point count,
+ *                  [2:3]=X (12 bit), [4:5]=Y (12 bit),
+ *                  [6]=weight, [7]=area
+ * The read requires STOP between the write and the read, hence two separate
+ * i2c_master_send()/i2c_master_recv() transfers rather than a combined
+ * repeated-start message.
+ *
+ * This driver polls the controller, so it does not depend on the vendor
+ * interrupt/reset GPIO wiring which is not described in the ported DTS.
+ */
+
+#include <linux/module.h>
+#include <linux/i2c.h>
+#include <linux/input.h>
+#include <linux/input/mt.h>
+#include <linux/delay.h>
+#include <linux/workqueue.h>
+#include <linux/slab.h>
+
+#define AXS_I2C_ADDR		0x3b
+#define AXS_CMD_LEN		8
+#define AXS_READ_LEN		8
+#define AXS_POLL_MS		10
+
+static int axs_x_max = 240;
+static int axs_y_max = 1020;
+static int axs_swap_xy;
+static int axs_invert_x;
+static int axs_invert_y;
+module_param(axs_x_max, int, 0644);
+module_param(axs_y_max, int, 0644);
+module_param(axs_swap_xy, int, 0644);
+module_param(axs_invert_x, int, 0644);
+module_param(axs_invert_y, int, 0644);
+
+static const u8 axs_read_cmd[AXS_CMD_LEN] = {
+	0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x08
+};
+
+struct axs_ts {
+	struct i2c_client *client;
+	struct input_dev *input;
+	struct delayed_work work;
+	bool down;
+	unsigned int dbg;
+};
+
+static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
+{
+	u8 buf[AXS_READ_LEN];
+	int ret;
+
+	ret = i2c_master_send(ts->client, axs_read_cmd, AXS_CMD_LEN);
+	if (ret != AXS_CMD_LEN)
+		return ret < 0 ? ret : -EIO;
+	ret = i2c_master_recv(ts->client, buf, AXS_READ_LEN);
+	if (ret != AXS_READ_LEN)
+		return ret < 0 ? ret : -EIO;
+
+	if (buf[0] != 0 || buf[1] == 0) {
+		*down = false;
+		return 0;
+	}
+
+	*x = ((buf[2] & 0x0f) << 8) | buf[3];
+	*y = ((buf[4] & 0x0f) << 8) | buf[5];
+	if (axs_swap_xy) {
+		int tmp = *x;
+		*x = *y;
+		*y = tmp;
+	}
+	if (axs_invert_x)
+		*x = axs_x_max - *x;
+	if (axs_invert_y)
+		*y = axs_y_max - *y;
+	if (*x < 0)
+		*x = 0;
+	if (*x > axs_x_max)
+		*x = axs_x_max;
+	if (*y < 0)
+		*y = 0;
+	if (*y > axs_y_max)
+		*y = axs_y_max;
+	*down = true;
+	return 0;
+}
+
+static void axs_poll_work(struct work_struct *work)
+{
+	struct axs_ts *ts = container_of(to_delayed_work(work), struct axs_ts, work);
+	int x = 0, y = 0;
+	bool down = false;
+
+	if (!axs_read_point(ts, &x, &y, &down)) {
+		if (down) {
+			input_mt_slot(ts->input, 0);
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+			input_report_abs(ts->input, ABS_MT_POSITION_X, x);
+			input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
+			input_report_key(ts->input, BTN_TOUCH, 1);
+			if (ts->dbg++ < 8)
+				pr_info("axs15231b_ts: down (%d,%d)\n", x, y);
+		} else if (ts->down) {
+			input_mt_slot(ts->input, 0);
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+			input_report_key(ts->input, BTN_TOUCH, 0);
+		}
+		if (down || ts->down)
+			input_sync(ts->input);
+		ts->down = down;
+	}
+
+	schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
+}
+
+static int axs_ts_probe(struct i2c_client *client,
+			const struct i2c_device_id *id)
+{
+	struct axs_ts *ts;
+	struct input_dev *input;
+	int err;
+
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
+		return -ENODEV;
+
+	ts = kzalloc(sizeof(*ts), GFP_KERNEL);
+	if (!ts)
+		return -ENOMEM;
+	input = input_allocate_device();
+	if (!input) {
+		kfree(ts);
+		return -ENOMEM;
+	}
+
+	ts->client = client;
+	ts->input = input;
+	i2c_set_clientdata(client, ts);
+
+	/* Verify the controller actually answers on this adapter before
+	 * registering an input device (only one I2C bus carries the panel). */
+	{
+		int x, y;
+		bool down;
+
+		err = axs_read_point(ts, &x, &y, &down);
+		if (err) {
+			dev_dbg(&client->dev, "axs15231b_ts: no response on i2c-%d (%d)\n",
+				client->adapter->nr, err);
+			goto err_free;
+		}
+		pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered (down=%d)\n",
+			client->adapter->nr, client->addr, down);
+	}
+
+	input->name = "axs15231b_ts";
+	input->phys = "input/axs15231b_ts";
+	input->dev.parent = &client->dev;
+	set_bit(EV_ABS, input->evbit);
+	set_bit(EV_KEY, input->evbit);
+	set_bit(BTN_TOUCH, input->keybit);
+	input_set_abs_params(input, ABS_MT_POSITION_X, 0, axs_x_max, 0, 0);
+	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, axs_y_max, 0, 0);
+	err = input_mt_init_slots(input, 1, 0);
+	if (err)
+		goto err_free;
+
+	err = input_register_device(input);
+	if (err)
+		goto err_free;
+
+	INIT_DELAYED_WORK(&ts->work, axs_poll_work);
+	schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
+	pr_info("axs15231b_ts: ready on i2c-%d addr 0x%02x, %dx%d\n",
+		client->adapter->nr, client->addr, axs_x_max, axs_y_max);
+	return 0;
+
+err_free:
+	input_free_device(input);
+	kfree(ts);
+	return err;
+}
+
+static int axs_ts_remove(struct i2c_client *client)
+{
+	struct axs_ts *ts = i2c_get_clientdata(client);
+
+	cancel_delayed_work_sync(&ts->work);
+	input_unregister_device(ts->input);
+	kfree(ts);
+	return 0;
+}
+
+static const struct i2c_device_id axs_ts_id[] = {
+	{ "axs15231b_ts", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(i2c, axs_ts_id);
+
+static struct i2c_driver axs_ts_driver = {
+	.driver = {
+		.name = "axs15231b_ts",
+	},
+	.probe = axs_ts_probe,
+	.remove = axs_ts_remove,
+	.id_table = axs_ts_id,
+};
+
+static int __init axs_ts_init(void)
+{
+	int i, created = 0;
+
+	for (i = 0; i < 4; i++) {
+		struct i2c_adapter *adap = i2c_get_adapter(i);
+		struct i2c_board_info info = {
+			I2C_BOARD_INFO("axs15231b_ts", AXS_I2C_ADDR)
+		};
+		struct i2c_client *client;
+
+		if (!adap)
+			continue;
+		client = i2c_new_device(adap, &info);
+		i2c_put_adapter(adap);
+		if (client)
+			created++;
+	}
+	if (!created) {
+		pr_err("axs15231b_ts: no I2C adapter available\n");
+		return -ENODEV;
+	}
+	return i2c_register_driver(THIS_MODULE, &axs_ts_driver);
+}
+
+static void __exit axs_ts_exit(void)
+{
+	i2c_del_driver(&axs_ts_driver);
+}
+
+late_initcall(axs_ts_init);
+module_exit(axs_ts_exit);
+
+MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("AXS15231B I2C touchscreen driver");
