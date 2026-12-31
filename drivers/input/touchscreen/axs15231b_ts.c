@@ -50,12 +50,13 @@ struct axs_ts {
 	struct delayed_work work;
 	bool down;
 	unsigned int dbg;
+	u8 last_raw[AXS_READ_LEN];
 };
 
 static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 {
 	u8 buf[AXS_READ_LEN];
-	int ret;
+	int ret, rx, ry;
 
 	ret = i2c_master_send(ts->client, axs_read_cmd, AXS_CMD_LEN);
 	if (ret != AXS_CMD_LEN)
@@ -64,13 +65,24 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 	if (ret != AXS_READ_LEN)
 		return ret < 0 ? ret : -EIO;
 
-	if (buf[0] != 0 || buf[1] == 0) {
+	memcpy(ts->last_raw, buf, AXS_READ_LEN);
+
+	/* ESPHome AXS15231B layout: buf[0]==0 & buf[1]>=1 means a contact.
+	 * Reject obviously bogus frames so noise can never generate phantom
+	 * touches (which Android turns into a runaway pointer). */
+	if (buf[0] != 0 || buf[1] == 0 || buf[1] > 5) {
 		*down = false;
 		return 0;
 	}
 
-	*x = ((buf[2] & 0x0f) << 8) | buf[3];
-	*y = ((buf[4] & 0x0f) << 8) | buf[5];
+	rx = ((buf[2] & 0x0f) << 8) | buf[3];
+	ry = ((buf[4] & 0x0f) << 8) | buf[5];
+	if (rx > axs_x_max || ry > axs_y_max) {
+		*down = false;
+		return 0;
+	}
+	*x = rx;
+	*y = ry;
 	if (axs_swap_xy) {
 		int tmp = *x;
 		*x = *y;
@@ -106,7 +118,8 @@ static void axs_poll_work(struct work_struct *work)
 			input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
 			input_report_key(ts->input, BTN_TOUCH, 1);
 			if (ts->dbg++ < 8)
-				pr_info("axs15231b_ts: down (%d,%d)\n", x, y);
+				pr_info("axs15231b_ts: down (%d,%d) raw %*ph\n",
+					x, y, AXS_READ_LEN, ts->last_raw);
 		} else if (ts->down) {
 			input_mt_slot(ts->input, 0);
 			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
@@ -167,7 +180,10 @@ static int axs_ts_probe(struct i2c_client *client,
 	set_bit(BTN_TOUCH, input->keybit);
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, axs_x_max, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, axs_y_max, 0, 0);
-	err = input_mt_init_slots(input, 1, 0);
+	/* INPUT_MT_DIRECT marks this as a direct touchscreen, not an
+	 * indirect pointer/touchpad (which would make Android show a mouse
+	 * cursor that can wander off). */
+	err = input_mt_init_slots(input, 1, INPUT_MT_DIRECT);
 	if (err)
 		goto err_free;
 

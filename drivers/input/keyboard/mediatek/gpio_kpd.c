@@ -5,7 +5,12 @@
  * "mediatek, gpio-kpd-eint" DTS node (gpio_kpd@17, EINT 17).  The ported
  * kernel only has the standard MTK matrix/PMIC keypad, so the board's power
  * key never generates KEY_POWER and cannot wake the screen.  This driver
- * binds that EINT, reports KEY_POWER and enables it as a wakeup source.
+ * binds that EINT, reports KEY_POWER with a short pulse and enables it as a
+ * wakeup source.
+ *
+ * Do not call gpio_request()/gpio_direction_input() on the EINT pin: on
+ * MT6580 that would switch the pinmux away from EINT mode and stop the
+ * wakeup interrupt from firing.  We only read the GPIO data register.
  */
 
 #include <linux/module.h>
@@ -18,25 +23,47 @@
 #include <linux/of_platform.h>
 #include <linux/input.h>
 #include <linux/slab.h>
+#include <linux/timer.h>
+
+#define GPIO_KPD_PULSE_MS	80
 
 struct gpio_kpd {
 	struct input_dev *input;
 	int irq;
 	int gpio;
+	struct timer_list release_timer;
+	bool pressed;
 };
+
+static void gpio_kpd_release(unsigned long data)
+{
+	struct gpio_kpd *kpd = (struct gpio_kpd *)data;
+
+	kpd->pressed = false;
+	input_report_key(kpd->input, KEY_POWER, 0);
+	input_sync(kpd->input);
+}
 
 static irqreturn_t gpio_kpd_irq(int irq, void *dev_id)
 {
 	struct gpio_kpd *kpd = dev_id;
-	int pressed;
+	bool pressed;
 
 	if (gpio_is_valid(kpd->gpio))
 		pressed = !gpio_get_value(kpd->gpio);
 	else
-		pressed = 1;
+		pressed = true;
 
-	input_report_key(kpd->input, KEY_POWER, pressed);
-	input_sync(kpd->input);
+	if (pressed && !kpd->pressed) {
+		kpd->pressed = true;
+		input_report_key(kpd->input, KEY_POWER, 1);
+		input_sync(kpd->input);
+		mod_timer(&kpd->release_timer,
+			  jiffies + msecs_to_jiffies(GPIO_KPD_PULSE_MS));
+	} else if (!pressed && kpd->pressed) {
+		del_timer(&kpd->release_timer);
+		gpio_kpd_release((unsigned long)kpd);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -56,28 +83,17 @@ static int gpio_kpd_probe(struct platform_device *pdev)
 
 	/* The first cell of "interrupts" is the MTK EINT/GPIO number. */
 	of_property_read_u32_index(np, "interrupts", 0, &eint);
-	kpd->gpio = eint;
+	kpd->gpio = gpio_is_valid(eint) ? (int)eint : -1;
 	kpd->irq = irq_of_parse_and_map(np, 0);
 	if (!kpd->irq) {
 		err = -EINVAL;
 		goto err_free;
 	}
 
-	if (gpio_is_valid(kpd->gpio)) {
-		err = gpio_request_one(kpd->gpio, GPIOF_IN, "gpio_kpd");
-		if (err) {
-			dev_warn(&pdev->dev, "gpio_kpd: gpio %d request failed (%d)\n",
-				 kpd->gpio, err);
-			kpd->gpio = -1;
-		}
-	} else {
-		kpd->gpio = -1;
-	}
-
 	kpd->input = input_allocate_device();
 	if (!kpd->input) {
 		err = -ENOMEM;
-		goto err_gpio;
+		goto err_irq;
 	}
 	kpd->input->name = "gpio_kpd";
 	kpd->input->phys = "gpio_kpd/input0";
@@ -89,12 +105,14 @@ static int gpio_kpd_probe(struct platform_device *pdev)
 	if (err)
 		goto err_input;
 
+	setup_timer(&kpd->release_timer, gpio_kpd_release, (unsigned long)kpd);
 	err = request_irq(kpd->irq, gpio_kpd_irq,
 			  IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING |
 			  IRQF_NO_SUSPEND, "gpio_kpd", kpd);
 	if (err) {
 		dev_err(&pdev->dev, "gpio_kpd: request_irq(%d) failed (%d)\n",
 			kpd->irq, err);
+		del_timer_sync(&kpd->release_timer);
 		input_unregister_device(kpd->input);
 		kpd->input = NULL;
 		goto err_input;
@@ -102,16 +120,15 @@ static int gpio_kpd_probe(struct platform_device *pdev)
 
 	device_init_wakeup(&pdev->dev, true);
 	platform_set_drvdata(pdev, kpd);
-	pr_info("gpio_kpd: power key on EINT/GPIO %d (irq %d)\n",
-		kpd->gpio, kpd->irq);
+	pr_info("gpio_kpd: power key on EINT/GPIO %d (irq %d, initial=%d)\n",
+		kpd->gpio, kpd->irq,
+		gpio_is_valid(kpd->gpio) ? gpio_get_value(kpd->gpio) : -1);
 	return 0;
 
 err_input:
 	if (kpd->input)
 		input_free_device(kpd->input);
-err_gpio:
-	if (gpio_is_valid(kpd->gpio))
-		gpio_free(kpd->gpio);
+err_irq:
 	irq_dispose_mapping(kpd->irq);
 err_free:
 	kfree(kpd);
@@ -124,9 +141,8 @@ static int gpio_kpd_remove(struct platform_device *pdev)
 
 	device_init_wakeup(&pdev->dev, false);
 	free_irq(kpd->irq, kpd);
+	del_timer_sync(&kpd->release_timer);
 	input_unregister_device(kpd->input);
-	if (gpio_is_valid(kpd->gpio))
-		gpio_free(kpd->gpio);
 	irq_dispose_mapping(kpd->irq);
 	kfree(kpd);
 	return 0;
