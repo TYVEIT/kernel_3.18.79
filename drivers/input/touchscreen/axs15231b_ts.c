@@ -12,8 +12,13 @@
  * i2c_master_send()/i2c_master_recv() transfers rather than a combined
  * repeated-start message.
  *
- * This driver polls the controller, so it does not depend on the vendor
- * interrupt/reset GPIO wiring which is not described in the ported DTS.
+ * Stock DTS powers the panel through "vtouch-supply" (PMIC VGP1 LDO) and
+ * stock mtk_tpd suspends/resumes the touch driver on FB_BLANK events.  The
+ * panel controller goes to sleep / loses power on screen-off if VGP1 is not
+ * held on by a consumer, which shows up as a continuous I2C ACKERR storm on
+ * addr 0x3b and bogus contact frames on resume.  This driver therefore holds
+ * VGP1 enabled, power-cycles it on I2C failure or display wake, and stops
+ * polling while the framebuffer is blanked.
  */
 
 #include <linux/module.h>
@@ -23,22 +28,32 @@
 #include <linux/delay.h>
 #include <linux/workqueue.h>
 #include <linux/slab.h>
+#include <linux/regulator/consumer.h>
+#include <linux/fb.h>
 
 #define AXS_I2C_ADDR		0x3b
 #define AXS_CMD_LEN		8
 #define AXS_READ_LEN		8
 #define AXS_POLL_MS		10
+#define AXS_ERR_POLL_MS		250
+#define AXS_ERR_RECOVERY	4
+#define AXS_STABLE_FRAMES	3
+#define AXS_MOVE_TOL		24
+#define AXS_MAX_JUMP		80
 
 static int axs_x_max = 240;
 static int axs_y_max = 1020;
 static int axs_swap_xy;
 static int axs_invert_x;
 static int axs_invert_y;
+/* 0 = keep whatever voltage the bootloader configured on VGP1 */
+static int axs_vtouch_uv;
 module_param(axs_x_max, int, 0644);
 module_param(axs_y_max, int, 0644);
 module_param(axs_swap_xy, int, 0644);
 module_param(axs_invert_x, int, 0644);
 module_param(axs_invert_y, int, 0644);
+module_param(axs_vtouch_uv, int, 0644);
 
 static const u8 axs_read_cmd[AXS_CMD_LEN] = {
 	0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x08
@@ -49,12 +64,40 @@ struct axs_ts {
 	struct input_dev *input;
 	struct delayed_work work;
 	bool down;
+	bool screen_on;
 	unsigned long last_dbg;
+	unsigned long last_raw_dbg;
+	unsigned long last_recovery;
 	int raw_x, raw_y;
 	int err_streak;
 	int cand_x, cand_y, cand_cnt;
+	int move_x, move_y, move_cnt;
 	u8 last_raw[AXS_READ_LEN];
 };
+
+static struct axs_ts *axs_active_ts;
+static struct regulator *axs_vtouch;
+
+static void axs_vtouch_cycle(void)
+{
+	int ret, uv;
+
+	if (!axs_vtouch || !axs_active_ts)
+		return;
+	if (time_before(jiffies, axs_active_ts->last_recovery + HZ * 5))
+		return;
+	axs_active_ts->last_recovery = jiffies;
+
+	ret = regulator_disable(axs_vtouch);
+	msleep(20);
+	if (axs_vtouch_uv > 0)
+		regulator_set_voltage(axs_vtouch, axs_vtouch_uv, axs_vtouch_uv);
+	ret = regulator_enable(axs_vtouch);
+	msleep(30);
+	uv = regulator_get_voltage(axs_vtouch);
+	pr_info("axs15231b_ts: vtouch(vgp1) power cycle (disable=%d enable=%d uv=%d)\n",
+		ret < 0 ? ret : 0, ret, uv);
+}
 
 static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 {
@@ -70,10 +113,19 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 
 	memcpy(ts->last_raw, buf, AXS_READ_LEN);
 
+	/* Sample contact frames so the exact protocol/pressure fields can be
+	 * verified against real touches on this panel. */
+	if (buf[0] == 0 && buf[1] > 0 &&
+	    time_after(jiffies, ts->last_raw_dbg + HZ)) {
+		ts->last_raw_dbg = jiffies;
+		pr_info("axs15231b_ts: frame data=%*ph\n",
+			AXS_READ_LEN, ts->last_raw);
+	}
+
 	/* ESPHome AXS15231B layout: buf[0]==0 & buf[1]>=1 means a contact.
 	 * Reject obviously bogus frames so noise can never generate phantom
 	 * touches (which Android turns into a runaway pointer). */
-	if (buf[0] != 0 || buf[1] == 0 || buf[1] > 5) {
+	if (buf[0] != 0 || buf[1] == 0 || buf[1] > 2) {
 		*down = false;
 		return 0;
 	}
@@ -117,26 +169,30 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
  * The controller can return single-frame bogus contact reports when polled
  * (seen as endless phantom DOWN/UP on getevent, which keeps Android from
  * turning the screen on).  Require 3 consecutive, spatially consistent
- * frames before reporting a contact, and stop polling an adapter that keeps
- * returning I2C errors instead of flooding dmesg with ACKERR.
+ * frames before reporting a contact, and apply the same consistency check
+ * to movement so a single bad frame cannot make the pointer fly across the
+ * screen.
  */
-#define AXS_STABLE_FRAMES	3
-#define AXS_MOVE_TOL		24
-#define AXS_MAX_I2C_ERRORS	3
-
 static void axs_poll_work(struct work_struct *work)
 {
 	struct axs_ts *ts = container_of(to_delayed_work(work), struct axs_ts, work);
 	int x = 0, y = 0;
 	bool down = false;
-	int ret;
+	int ret, interval = AXS_POLL_MS;
+
+	if (!ts->screen_on)
+		return;
 
 	ret = axs_read_point(ts, &x, &y, &down);
 	if (ret) {
 		if (++ts->err_streak == 1)
-			pr_warn("axs15231b_ts: i2c-%d addr 0x%02x read error %d, retrying slowly\n",
+			pr_warn("axs15231b_ts: i2c-%d addr 0x%02x read error %d, backing off\n",
 				ts->client->adapter->nr, ts->client->addr, ret);
+		if (ts->err_streak >= AXS_ERR_RECOVERY)
+			axs_vtouch_cycle();
 		ts->cand_cnt = 0;
+		ts->move_cnt = 0;
+		interval = AXS_ERR_POLL_MS;
 		goto resched;
 	}
 	ts->err_streak = 0;
@@ -150,29 +206,51 @@ static void axs_poll_work(struct work_struct *work)
 			ts->cand_y = y;
 			ts->cand_cnt = 1;
 		}
-		if (!ts->down && ts->cand_cnt >= AXS_STABLE_FRAMES) {
-			ts->down = true;
-			input_mt_slot(ts->input, 0);
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-			input_report_abs(ts->input, ABS_MT_POSITION_X, x);
-			input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
-			input_report_key(ts->input, BTN_TOUCH, 1);
-			input_sync(ts->input);
-			if (time_after(jiffies, ts->last_dbg + HZ / 2)) {
-				ts->last_dbg = jiffies;
-				pr_info("axs15231b_ts: raw=(%d,%d) mapped=(%d,%d) data=%*ph\n",
-					ts->raw_x, ts->raw_y, x, y,
-					AXS_READ_LEN, ts->last_raw);
+		if (!ts->down) {
+			if (ts->cand_cnt >= AXS_STABLE_FRAMES) {
+				ts->down = true;
+				ts->move_x = x;
+				ts->move_y = y;
+				ts->move_cnt = 1;
+				input_mt_slot(ts->input, 0);
+				input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+				input_report_abs(ts->input, ABS_MT_POSITION_X, x);
+				input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
+				input_report_key(ts->input, BTN_TOUCH, 1);
+				input_sync(ts->input);
+				if (time_after(jiffies, ts->last_dbg + HZ / 2)) {
+					ts->last_dbg = jiffies;
+					pr_info("axs15231b_ts: raw=(%d,%d) mapped=(%d,%d) data=%*ph\n",
+						ts->raw_x, ts->raw_y, x, y,
+						AXS_READ_LEN, ts->last_raw);
+				}
 			}
-		} else if (ts->down) {
-			input_mt_slot(ts->input, 0);
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-			input_report_abs(ts->input, ABS_MT_POSITION_X, x);
-			input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
-			input_sync(ts->input);
+		} else {
+			/* Reject impossible single-frame jumps and require two
+			 * consistent frames before moving an active contact. */
+			if (abs(x - ts->move_x) <= AXS_MAX_JUMP &&
+			    abs(y - ts->move_y) <= AXS_MAX_JUMP) {
+				if (abs(x - ts->move_x) <= AXS_MOVE_TOL &&
+				    abs(y - ts->move_y) <= AXS_MOVE_TOL)
+					ts->move_cnt++;
+				else
+					ts->move_cnt = 1;
+				ts->move_x = x;
+				ts->move_y = y;
+			} else {
+				ts->move_cnt = 0;
+			}
+			if (ts->move_cnt >= 2) {
+				input_mt_slot(ts->input, 0);
+				input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+				input_report_abs(ts->input, ABS_MT_POSITION_X, x);
+				input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
+				input_sync(ts->input);
+			}
 		}
 	} else {
 		ts->cand_cnt = 0;
+		ts->move_cnt = 0;
 		if (ts->down) {
 			ts->down = false;
 			input_mt_slot(ts->input, 0);
@@ -183,18 +261,50 @@ static void axs_poll_work(struct work_struct *work)
 	}
 
 resched:
-	if (ts->err_streak >= AXS_MAX_I2C_ERRORS)
-		schedule_delayed_work(&ts->work, msecs_to_jiffies(200));
-	else
-		schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
+	schedule_delayed_work(&ts->work, msecs_to_jiffies(interval));
 }
+
+static int axs_fb_notifier(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct fb_event *evdata = data;
+	int blank;
+
+	if (event != FB_EVENT_BLANK || !axs_active_ts)
+		return 0;
+
+	blank = *(int *)evdata->data;
+	if (blank == FB_BLANK_POWERDOWN) {
+		axs_active_ts->screen_on = false;
+		axs_active_ts->cand_cnt = 0;
+		axs_active_ts->move_cnt = 0;
+		if (axs_active_ts->down) {
+			axs_active_ts->down = false;
+			input_mt_slot(axs_active_ts->input, 0);
+			input_mt_report_slot_state(axs_active_ts->input, MT_TOOL_FINGER, false);
+			input_report_key(axs_active_ts->input, BTN_TOUCH, 0);
+			input_sync(axs_active_ts->input);
+		}
+		pr_info("axs15231b_ts: fb blank, polling stopped\n");
+	} else if (blank == FB_BLANK_UNBLANK) {
+		axs_active_ts->screen_on = true;
+		axs_active_ts->err_streak = 0;
+		axs_vtouch_cycle();
+		schedule_delayed_work(&axs_active_ts->work, msecs_to_jiffies(AXS_POLL_MS));
+		pr_info("axs15231b_ts: fb unblank, polling restarted\n");
+	}
+	return 0;
+}
+
+static struct notifier_block axs_fb_nb = {
+	.notifier_call = axs_fb_notifier,
+};
 
 static int axs_ts_probe(struct i2c_client *client,
 			const struct i2c_device_id *id)
 {
 	struct axs_ts *ts;
 	struct input_dev *input;
-	int err;
+	int err, uv;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -ENODEV;
@@ -210,6 +320,7 @@ static int axs_ts_probe(struct i2c_client *client,
 
 	ts->client = client;
 	ts->input = input;
+	ts->screen_on = true;
 	i2c_set_clientdata(client, ts);
 
 	/* Verify the controller actually answers on this adapter before
@@ -229,6 +340,27 @@ static int axs_ts_probe(struct i2c_client *client,
 		pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered (down=%d) raw=%*ph\n",
 			client->adapter->nr, client->addr, down,
 			AXS_READ_LEN, ts->last_raw);
+	}
+
+	/* Hold the panel supply (DTS touch@0 vtouch-supply = PMIC VGP1 LDO)
+	 * enabled.  Without a regulator consumer the LDO can be turned off on
+	 * suspend, leaving the touch controller unpowered and generating an
+	 * endless I2C ACKERR storm once polling resumes. */
+	if (!axs_vtouch) {
+		axs_vtouch = regulator_get(NULL, "vgp1");
+		if (IS_ERR(axs_vtouch)) {
+			pr_warn("axs15231b_ts: vtouch(vgp1) get failed (%ld)\n",
+				PTR_ERR(axs_vtouch));
+			axs_vtouch = NULL;
+		} else {
+			if (axs_vtouch_uv > 0)
+				regulator_set_voltage(axs_vtouch,
+						      axs_vtouch_uv, axs_vtouch_uv);
+			err = regulator_enable(axs_vtouch);
+			uv = regulator_get_voltage(axs_vtouch);
+			pr_info("axs15231b_ts: vtouch(vgp1) enabled=%d uv=%d ret=%d\n",
+				regulator_is_enabled(axs_vtouch), uv, err);
+		}
 	}
 
 	input->name = "axs15231b_ts";
@@ -251,6 +383,8 @@ static int axs_ts_probe(struct i2c_client *client,
 		goto err_free;
 
 	INIT_DELAYED_WORK(&ts->work, axs_poll_work);
+	axs_active_ts = ts;
+	fb_register_client(&axs_fb_nb);
 	schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
 	pr_info("axs15231b_ts: ready on i2c-%d addr 0x%02x, %dx%d\n",
 		client->adapter->nr, client->addr, axs_x_max, axs_y_max);
@@ -266,8 +400,16 @@ static int axs_ts_remove(struct i2c_client *client)
 {
 	struct axs_ts *ts = i2c_get_clientdata(client);
 
+	fb_unregister_client(&axs_fb_nb);
 	cancel_delayed_work_sync(&ts->work);
+	if (axs_active_ts == ts)
+		axs_active_ts = NULL;
 	input_unregister_device(ts->input);
+	if (axs_vtouch) {
+		regulator_disable(axs_vtouch);
+		regulator_put(axs_vtouch);
+		axs_vtouch = NULL;
+	}
 	kfree(ts);
 	return 0;
 }
