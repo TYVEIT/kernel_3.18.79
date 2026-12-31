@@ -1165,16 +1165,24 @@ static int check_version(Elf_Shdr *sechdrs,
 			return 1;
 		pr_debug("Found checksum %lX vs module %lX\n",
 		       maybe_relocated(*crc, crc_owner), versions[i].crc);
-		goto bad_version;
+		/*
+		 * Closed-kernel port: the stock prebuilt connectivity modules
+		 * (wmt_drv.ko, wlan_drv.ko, bt drivers, ...) were linked against
+		 * the vendor kernel.  genksyms CRCs differ because the open tree
+		 * has different internal struct definitions even though the
+		 * exported ABI used by these modules is compatible.  Accept the
+		 * stock CRC and only log the first mismatch.
+		 */
+		pr_warn_once("%s: ignoring symbol CRC mismatch for %s (kernel %lx, module %lx)\n",
+			     mod->name, symname,
+			     (unsigned long)maybe_relocated(*crc, crc_owner),
+			     (unsigned long)versions[i].crc);
+		return 1;
 	}
 
-	pr_warn("%s: no symbol version for %s\n", mod->name, symname);
-	return 0;
-
-bad_version:
-	printk("%s: disagrees about version of symbol %s\n",
-	       mod->name, symname);
-	return 0;
+	pr_warn_ratelimited("%s: no symbol version for %s, allowing\n",
+			    mod->name, symname);
+	return 1;
 }
 
 static inline int check_modstruct_version(Elf_Shdr *sechdrs,

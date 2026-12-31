@@ -1,24 +1,30 @@
 /*
- * axs15231b_ts.c - minimal AXS15231B I2C touchscreen driver
+ * axs15231b_ts.c - AXS15231B I2C touchscreen driver for the open 3.18 port
  *
- * The stock closed-source kernel used CONFIG_TOUCHSCREEN_AXS_DRIVER ("axs_ts",
- * V2.1.6).  Its I2C slave address (0x3B) was recovered from the stock kernel
- * image; the protocol matches the published AXS15231B command set:
- *   write {0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x08}
- *   read  8 bytes: [0]=gesture/0 if touched, [1]=point count,
- *                  [2:3]=X (12 bit), [4:5]=Y (12 bit),
- *                  [6]=weight, [7]=area
- * The read requires STOP between the write and the read, hence two separate
- * i2c_master_send()/i2c_master_recv() transfers rather than a combined
- * repeated-start message.
+ * The stock closed-source kernel used CONFIG_TOUCHSCREEN_AXS_DRIVER
+ * ("axs_ts" V2.1.6).  Its I2C wire protocol was recovered from the stock
+ * kernel binary and differs from the commonly published 8-byte sequence:
  *
- * Stock DTS powers the panel through "vtouch-supply" (PMIC VGP1 LDO) and
- * stock mtk_tpd suspends/resumes the touch driver on FB_BLANK events.  The
- * panel controller goes to sleep / loses power on screen-off if VGP1 is not
- * held on by a consumer, which shows up as a continuous I2C ACKERR storm on
- * addr 0x3b and bogus contact frames on resume.  This driver therefore holds
- * VGP1 enabled, power-cycles it on I2C failure or display wake, and stops
- * polling while the framebuffer is blanked.
+ *   touch report read (11-byte request, then 8-byte read):
+ *     0xb5 0xab 0xa5 0x5a  0x00 0x00  0x00 0x08  0x00 0x00 0x00
+ *
+ *   SFR register read (11-byte request, then 1-byte read):
+ *     0x5a 0xa5 0xab 0xb5  0x00 0x00  len_hi len_lo  0x00 0x80  reg
+ *
+ *   Report layout (8 bytes):
+ *     buf[1] >> 4 must be 0; buf[1] & 0x0f is the point count (0 = no touch)
+ *     buf[2..3] X (12 bit): ((buf[2] & 0x0f) << 8) | buf[3]
+ *     buf[4..5] Y (12 bit): ((buf[4] & 0x0f) << 8) | buf[5]
+ *     buf[4] >> 4 must be 0 for a valid point (checked by the stock driver)
+ *   SFR 0x89 is the firmware version (read twice, must match).
+ *
+ * Earlier revisions of this driver sent only the first 8 bytes of the read
+ * request.  The controller ACKed the transaction but returned stale/all-zero
+ * bytes, so the driver registered and polled yet never reported a touch.
+ *
+ * The panel is powered by PMIC VGP1 ("vgp1", DTS touch@0 vtouch-supply).
+ * VGP1 is enabled and held before the first transfer; if the first frame
+ * fails the supply is power-cycled once to reset the controller.
  */
 
 #include <linux/module.h>
@@ -32,15 +38,16 @@
 #include <linux/fb.h>
 
 #define AXS_I2C_ADDR		0x3b
-#define AXS_CMD_LEN		8
+#define AXS_CMD_LEN		11
 #define AXS_READ_LEN		8
 #define AXS_POLL_MS		10
 #define AXS_ERR_POLL_MS		250
 #define AXS_ERR_RECOVERY	4
-#define AXS_STABLE_FRAMES	5
+#define AXS_STABLE_FRAMES	3
 #define AXS_MOVE_TOL		24
 #define AXS_MAX_JUMP		80
 
+static int axs_bus = 1;
 static int axs_x_max = 240;
 static int axs_y_max = 1020;
 static int axs_swap_xy;
@@ -48,6 +55,7 @@ static int axs_invert_x;
 static int axs_invert_y;
 /* 0 = keep whatever voltage the bootloader configured on VGP1 */
 static int axs_vtouch_uv;
+module_param(axs_bus, int, 0444);
 module_param(axs_x_max, int, 0644);
 module_param(axs_y_max, int, 0644);
 module_param(axs_swap_xy, int, 0644);
@@ -56,7 +64,7 @@ module_param(axs_invert_y, int, 0644);
 module_param(axs_vtouch_uv, int, 0644);
 
 static const u8 axs_read_cmd[AXS_CMD_LEN] = {
-	0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x08
+	0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00
 };
 
 struct axs_ts {
@@ -93,18 +101,92 @@ static void axs_vtouch_cycle(void)
 	msleep(20);
 	if (axs_vtouch_uv > 0)
 		regulator_set_voltage(axs_vtouch, axs_vtouch_uv, axs_vtouch_uv);
+	ret |= regulator_enable(axs_vtouch);
+	msleep(50);
+	uv = regulator_get_voltage(axs_vtouch);
+	pr_info("axs15231b_ts: vtouch(vgp1) power cycle (ret=%d uv=%d)\n",
+		ret, uv);
+}
+
+static void axs_vtouch_reset(void)
+{
+	int ret;
+
+	if (!axs_vtouch)
+		return;
+	regulator_disable(axs_vtouch);
+	msleep(20);
+	if (axs_vtouch_uv > 0)
+		regulator_set_voltage(axs_vtouch, axs_vtouch_uv, axs_vtouch_uv);
 	ret = regulator_enable(axs_vtouch);
+	if (ret)
+		pr_warn("axs15231b_ts: vtouch(vgp1) enable failed (%d)\n", ret);
+	msleep(50);
+}
+
+static int axs_vtouch_setup(void)
+{
+	int err, uv;
+
+	if (axs_vtouch)
+		return 0;
+	axs_vtouch = regulator_get(NULL, "vgp1");
+	if (IS_ERR(axs_vtouch)) {
+		pr_warn("axs15231b_ts: vtouch(vgp1) get failed (%ld)\n",
+			PTR_ERR(axs_vtouch));
+		axs_vtouch = NULL;
+		return -ENODEV;
+	}
+	if (axs_vtouch_uv > 0)
+		regulator_set_voltage(axs_vtouch, axs_vtouch_uv, axs_vtouch_uv);
+	err = regulator_enable(axs_vtouch);
 	msleep(30);
 	uv = regulator_get_voltage(axs_vtouch);
-	pr_info("axs15231b_ts: vtouch(vgp1) power cycle (disable=%d enable=%d uv=%d)\n",
-		ret < 0 ? ret : 0, ret, uv);
+	pr_info("axs15231b_ts: vtouch(vgp1) enabled=%d uv=%d ret=%d\n",
+		regulator_is_enabled(axs_vtouch), uv, err);
+	return 0;
+}
+
+static int axs_read_sfr_reg(struct axs_ts *ts, u8 reg, u8 *val)
+{
+	u8 cmd[AXS_CMD_LEN] = {
+		0x5a, 0xa5, 0xab, 0xb5, 0x00, 0x00, 0x00, 0x01, 0x00, 0x80, 0x00
+	};
+	int ret;
+
+	cmd[10] = reg;
+	ret = i2c_master_send(ts->client, cmd, AXS_CMD_LEN);
+	if (ret != AXS_CMD_LEN)
+		return ret < 0 ? ret : -EIO;
+	ret = i2c_master_recv(ts->client, val, 1);
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+	return 0;
+}
+
+static int axs_read_fw_version(struct axs_ts *ts, u8 *version)
+{
+	u8 v1, v2;
+	int ret;
+
+	ret = axs_read_sfr_reg(ts, 0x89, &v1);
+	if (ret)
+		return ret;
+	ret = axs_read_sfr_reg(ts, 0x89, &v2);
+	if (ret)
+		return ret;
+	if (v1 != v2)
+		return -EIO;
+	*version = v1;
+	return 0;
 }
 
 static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 {
 	u8 buf[AXS_READ_LEN];
-	int ret, rx, ry;
+	int ret, rx, ry, count;
 
+	*down = false;
 	ret = i2c_master_send(ts->client, axs_read_cmd, AXS_CMD_LEN);
 	if (ret != AXS_CMD_LEN)
 		return ret < 0 ? ret : -EIO;
@@ -114,21 +196,21 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 
 	memcpy(ts->last_raw, buf, AXS_READ_LEN);
 
-	/* Exact frame validation from the stock closed-source axs_ts V2.1.6
-	 * parser (recovered from the stock kernel image):
-	 *   buf[0] == 0, (buf[1] >> 4) == 0, (buf[4] >> 4) == 0
-	 * The two nibble checks were missing from our driver; without them
-	 * random I2C noise frames are accepted as contacts and show up as
-	 * phantom "white dots" even when nobody touches the panel. */
-	if (buf[0] != 0 || (buf[1] >> 4) != 0 ||
-	    (buf[1] & 0x0f) == 0 || (buf[1] & 0x0f) > 2 ||
-	    (buf[4] >> 4) != 0) {
-		*down = false;
+	/*
+	 * Match the stock axs_ts V2.1.6 parser:
+	 *   - high nibble of buf[1] must be zero
+	 *   - point count is in buf[1] & 0x0f (0 means no touch)
+	 *   - high nibble of buf[4] must be zero for a point
+	 * buf[0] and the high nibble of buf[2] are not part of the check.
+	 */
+	if ((buf[1] >> 4) != 0)
 		return 0;
-	}
+	count = buf[1] & 0x0f;
+	if (count == 0)
+		return 0;
+	if ((buf[4] >> 4) != 0)
+		return 0;
 
-	/* Sample valid contact frames so the exact protocol/pressure fields
-	 * can be verified against real touches on this panel. */
 	if (time_after(jiffies, ts->last_raw_dbg + HZ)) {
 		ts->last_raw_dbg = jiffies;
 		pr_info("axs15231b_ts: frame data=%*ph\n",
@@ -137,14 +219,6 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 
 	rx = ((buf[2] & 0x0f) << 8) | buf[3];
 	ry = ((buf[4] & 0x0f) << 8) | buf[5];
-	/* The controller reports 12-bit raw coordinates which may be in a
-	 * different orientation/range than the 240x1020 panel.  Accept the
-	 * whole 12-bit range and clamp to the panel for now, while logging the
-	 * raw bytes so the exact mapping can be calibrated. */
-	if (rx > 4095 || ry > 4095) {
-		*down = false;
-		return 0;
-	}
 	ts->raw_x = rx;
 	ts->raw_y = ry;
 	*x = rx;
@@ -170,14 +244,6 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 	return 0;
 }
 
-/*
- * The controller can return single-frame bogus contact reports when polled
- * (seen as endless phantom DOWN/UP on getevent, which keeps Android from
- * turning the screen on).  Require 3 consecutive, spatially consistent
- * frames before reporting a contact, and apply the same consistency check
- * to movement so a single bad frame cannot make the pointer fly across the
- * screen.
- */
 static void axs_poll_work(struct work_struct *work)
 {
 	struct axs_ts *ts = container_of(to_delayed_work(work), struct axs_ts, work);
@@ -187,9 +253,7 @@ static void axs_poll_work(struct work_struct *work)
 
 	if (!ts->screen_on)
 		return;
-	/* The controller can emit stale register contents right after display
-	 * wake; discard the first 200ms of frames so they cannot become
-	 * phantom contacts ("white dots"). */
+	/* Discard stale frames right after display wake. */
 	if (ts->screen_on_jiffies &&
 	    time_before(jiffies, ts->screen_on_jiffies + msecs_to_jiffies(200))) {
 		schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
@@ -299,9 +363,6 @@ static int axs_fb_notifier(struct notifier_block *nb, unsigned long event, void 
 		}
 		pr_info("axs15231b_ts: fb blank, polling stopped\n");
 	} else if (blank == FB_BLANK_UNBLANK) {
-		/* VGP1 is held enabled continuously; power-cycling it on every
-		 * wake resets the controller and makes it emit stale contact
-		 * frames.  Only cycle the supply on actual I2C failure. */
 		axs_active_ts->screen_on = true;
 		axs_active_ts->screen_on_jiffies = jiffies;
 		axs_active_ts->err_streak = 0;
@@ -322,7 +383,9 @@ static int axs_ts_probe(struct i2c_client *client,
 {
 	struct axs_ts *ts;
 	struct input_dev *input;
-	int err, uv;
+	int err, x, y;
+	bool down = false;
+	u8 ver = 0;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -ENODEV;
@@ -341,57 +404,37 @@ static int axs_ts_probe(struct i2c_client *client,
 	ts->screen_on = true;
 	i2c_set_clientdata(client, ts);
 
-	/* Verify the controller actually answers on this adapter before
-	 * registering an input device (only one I2C bus carries the panel). */
-	{
-		int x, y;
-		bool down;
+	/* Power the panel (VGP1) before the first I2C transfer. */
+	axs_vtouch_setup();
+	msleep(20);
 
+	err = axs_read_point(ts, &x, &y, &down);
+	if (err) {
+		pr_warn("axs15231b_ts: i2c-%d addr 0x%02x no response (%d), resetting vgp1\n",
+			client->adapter->nr, client->addr, err);
+		axs_vtouch_reset();
 		err = axs_read_point(ts, &x, &y, &down);
-		if (err) {
-			dev_dbg(&client->dev, "axs15231b_ts: no response on i2c-%d (%d)\n",
-				client->adapter->nr, err);
-			goto err_free;
-		}
-		/* An all-zero reply is a valid "no touch" frame, so it must not
-		 * reject the adapter. */
-		pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered (down=%d) raw=%*ph\n",
-			client->adapter->nr, client->addr, down,
-			AXS_READ_LEN, ts->last_raw);
+	}
+	if (err) {
+		pr_err("axs15231b_ts: i2c-%d addr 0x%02x still not responding (%d)\n",
+		       client->adapter->nr, client->addr, err);
+		goto err_free;
 	}
 
-	/* Hold the panel supply (DTS touch@0 vtouch-supply = PMIC VGP1 LDO)
-	 * enabled.  Without a regulator consumer the LDO can be turned off on
-	 * suspend, leaving the touch controller unpowered and generating an
-	 * endless I2C ACKERR storm once polling resumes. */
-	if (!axs_vtouch) {
-		axs_vtouch = regulator_get(NULL, "vgp1");
-		if (IS_ERR(axs_vtouch)) {
-			pr_warn("axs15231b_ts: vtouch(vgp1) get failed (%ld)\n",
-				PTR_ERR(axs_vtouch));
-			axs_vtouch = NULL;
-		} else {
-			if (axs_vtouch_uv > 0)
-				regulator_set_voltage(axs_vtouch,
-						      axs_vtouch_uv, axs_vtouch_uv);
-			err = regulator_enable(axs_vtouch);
-			uv = regulator_get_voltage(axs_vtouch);
-			pr_info("axs15231b_ts: vtouch(vgp1) enabled=%d uv=%d ret=%d\n",
-				regulator_is_enabled(axs_vtouch), uv, err);
-		}
-	}
+	err = axs_read_fw_version(ts, &ver);
+	pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered, fwver=%s0x%02x raw=%*ph\n",
+		client->adapter->nr, client->addr,
+		err ? "read-failed " : "", ver, AXS_READ_LEN, ts->last_raw);
 
 	input->name = "axs15231b_ts";
 	input->phys = "input/axs15231b_ts";
+	input->id.bustype = BUS_I2C;
 	input->dev.parent = &client->dev;
 	set_bit(EV_ABS, input->evbit);
 	set_bit(EV_KEY, input->evbit);
 	set_bit(BTN_TOUCH, input->keybit);
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, axs_x_max, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, axs_y_max, 0, 0);
-	/* INPUT_MT_DIRECT marks this as a direct touchscreen, not an
-	 * indirect pointer/touchpad (which would make Android show a mouse
-	 * cursor that can wander off). */
 	err = input_mt_init_slots(input, 1, INPUT_MT_DIRECT);
 	if (err)
 		goto err_free;
@@ -449,24 +492,21 @@ static struct i2c_driver axs_ts_driver = {
 
 static int __init axs_ts_init(void)
 {
-	int i, created = 0;
+	struct i2c_adapter *adap;
+	struct i2c_board_info info = {
+		I2C_BOARD_INFO("axs15231b_ts", AXS_I2C_ADDR)
+	};
+	struct i2c_client *client;
 
-	for (i = 0; i < 4; i++) {
-		struct i2c_adapter *adap = i2c_get_adapter(i);
-		struct i2c_board_info info = {
-			I2C_BOARD_INFO("axs15231b_ts", AXS_I2C_ADDR)
-		};
-		struct i2c_client *client;
-
-		if (!adap)
-			continue;
-		client = i2c_new_device(adap, &info);
-		i2c_put_adapter(adap);
-		if (client)
-			created++;
+	adap = i2c_get_adapter(axs_bus);
+	if (!adap) {
+		pr_err("axs15231b_ts: i2c adapter %d not found\n", axs_bus);
+		return -ENODEV;
 	}
-	if (!created) {
-		pr_err("axs15231b_ts: no I2C adapter available\n");
+	client = i2c_new_device(adap, &info);
+	i2c_put_adapter(adap);
+	if (!client) {
+		pr_err("axs15231b_ts: failed to instantiate i2c-%d client\n", axs_bus);
 		return -ENODEV;
 	}
 	return i2c_register_driver(THIS_MODULE, &axs_ts_driver);
