@@ -1,9 +1,7 @@
 /*
  * axs15231b_ts.c - AXS15231B I2C touchscreen driver for the open 3.18 port
  *
- * The stock closed-source kernel used CONFIG_TOUCHSCREEN_AXS_DRIVER
- * ("axs_ts" V2.1.6).  Its I2C wire protocol was recovered from the stock
- * kernel binary and differs from the commonly published 8-byte sequence:
+ * Wire protocol recovered from the stock closed-source axs_ts V2.1.6 driver:
  *
  *   touch report read (11-byte request, then 8-byte read):
  *     0xb5 0xab 0xa5 0x5a  0x00 0x00  0x00 0x08  0x00 0x00 0x00
@@ -12,19 +10,16 @@
  *     0x5a 0xa5 0xab 0xb5  0x00 0x00  len_hi len_lo  0x00 0x80  reg
  *
  *   Report layout (8 bytes):
- *     buf[1] >> 4 must be 0; buf[1] & 0x0f is the point count (0 = no touch)
+ *     buf[1] >> 4 must be 0; buf[1] & 0x0f is the point count
  *     buf[2..3] X (12 bit): ((buf[2] & 0x0f) << 8) | buf[3]
  *     buf[4..5] Y (12 bit): ((buf[4] & 0x0f) << 8) | buf[5]
- *     buf[4] >> 4 must be 0 for a valid point (checked by the stock driver)
- *   SFR 0x89 is the firmware version (read twice, must match).
+ *     buf[4] >> 4 must be 0 for a valid point
  *
- * Earlier revisions of this driver sent only the first 8 bytes of the read
- * request.  The controller ACKed the transaction but returned stale/all-zero
- * bytes, so the driver registered and polled yet never reported a touch.
- *
- * The panel is powered by PMIC VGP1 ("vgp1", DTS touch@0 vtouch-supply).
- * VGP1 is enabled and held before the first transfer; if the first frame
- * fails the supply is power-cycled once to reset the controller.
+ * The controller may be unpowered or still in reset when late_initcall
+ * runs, so probe never fails on a missing I2C reply.  The input device is
+ * registered unconditionally, the worker retries with backoff and raw
+ * frames are logged periodically so bring-up can be diagnosed from dmesg
+ * even after other drivers have pushed the boot log out of the ring.
  */
 
 #include <linux/module.h>
@@ -76,9 +71,11 @@ struct axs_ts {
 	unsigned long screen_on_jiffies;
 	unsigned long last_dbg;
 	unsigned long last_raw_dbg;
+	unsigned long last_err_dbg;
 	unsigned long last_recovery;
 	int raw_x, raw_y;
 	int err_streak;
+	int succ_streak;
 	int cand_x, cand_y, cand_cnt;
 	int move_x, move_y, move_cnt;
 	u8 last_raw[AXS_READ_LEN];
@@ -106,22 +103,6 @@ static void axs_vtouch_cycle(void)
 	uv = regulator_get_voltage(axs_vtouch);
 	pr_info("axs15231b_ts: vtouch(vgp1) power cycle (ret=%d uv=%d)\n",
 		ret, uv);
-}
-
-static void axs_vtouch_reset(void)
-{
-	int ret;
-
-	if (!axs_vtouch)
-		return;
-	regulator_disable(axs_vtouch);
-	msleep(20);
-	if (axs_vtouch_uv > 0)
-		regulator_set_voltage(axs_vtouch, axs_vtouch_uv, axs_vtouch_uv);
-	ret = regulator_enable(axs_vtouch);
-	if (ret)
-		pr_warn("axs15231b_ts: vtouch(vgp1) enable failed (%d)\n", ret);
-	msleep(50);
 }
 
 static int axs_vtouch_setup(void)
@@ -201,7 +182,6 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 	 *   - high nibble of buf[1] must be zero
 	 *   - point count is in buf[1] & 0x0f (0 means no touch)
 	 *   - high nibble of buf[4] must be zero for a point
-	 * buf[0] and the high nibble of buf[2] are not part of the check.
 	 */
 	if ((buf[1] >> 4) != 0)
 		return 0;
@@ -210,12 +190,6 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 		return 0;
 	if ((buf[4] >> 4) != 0)
 		return 0;
-
-	if (time_after(jiffies, ts->last_raw_dbg + HZ)) {
-		ts->last_raw_dbg = jiffies;
-		pr_info("axs15231b_ts: frame data=%*ph\n",
-			AXS_READ_LEN, ts->last_raw);
-	}
 
 	rx = ((buf[2] & 0x0f) << 8) | buf[3];
 	ry = ((buf[4] & 0x0f) << 8) | buf[5];
@@ -244,6 +218,24 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 	return 0;
 }
 
+static void axs_report_down(struct axs_ts *ts, int x, int y)
+{
+	input_mt_slot(ts->input, 0);
+	input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+	input_report_abs(ts->input, ABS_MT_POSITION_X, x);
+	input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
+	input_report_key(ts->input, BTN_TOUCH, 1);
+	input_sync(ts->input);
+}
+
+static void axs_report_up(struct axs_ts *ts)
+{
+	input_mt_slot(ts->input, 0);
+	input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+	input_report_key(ts->input, BTN_TOUCH, 0);
+	input_sync(ts->input);
+}
+
 static void axs_poll_work(struct work_struct *work)
 {
 	struct axs_ts *ts = container_of(to_delayed_work(work), struct axs_ts, work);
@@ -262,9 +254,14 @@ static void axs_poll_work(struct work_struct *work)
 
 	ret = axs_read_point(ts, &x, &y, &down);
 	if (ret) {
-		if (++ts->err_streak == 1)
-			pr_warn("axs15231b_ts: i2c-%d addr 0x%02x read error %d, backing off\n",
-				ts->client->adapter->nr, ts->client->addr, ret);
+		ts->err_streak++;
+		ts->succ_streak = 0;
+		if (time_after(jiffies, ts->last_err_dbg + HZ * 2)) {
+			ts->last_err_dbg = jiffies;
+			pr_warn("axs15231b_ts: i2c-%d addr 0x%02x read error %d (streak %d)\n",
+				ts->client->adapter->nr, ts->client->addr, ret,
+				ts->err_streak);
+		}
 		if (ts->err_streak >= AXS_ERR_RECOVERY)
 			axs_vtouch_cycle();
 		ts->cand_cnt = 0;
@@ -273,6 +270,16 @@ static void axs_poll_work(struct work_struct *work)
 		goto resched;
 	}
 	ts->err_streak = 0;
+	ts->succ_streak++;
+
+	/* Rate-limited raw frame telemetry: proves whether I2C actually
+	 * returns data and what the controller reports while idle/touched. */
+	if (time_after(jiffies, ts->last_raw_dbg + HZ * 2)) {
+		ts->last_raw_dbg = jiffies;
+		pr_info("axs15231b_ts: raw=%*ph b1=0x%02x cnt=%d down=%d succ=%d\n",
+			AXS_READ_LEN, ts->last_raw, ts->last_raw[1],
+			ts->last_raw[1] & 0x0f, down, ts->succ_streak);
+	}
 
 	if (down) {
 		if (ts->cand_cnt && abs(x - ts->cand_x) <= AXS_MOVE_TOL &&
@@ -289,12 +296,7 @@ static void axs_poll_work(struct work_struct *work)
 				ts->move_x = x;
 				ts->move_y = y;
 				ts->move_cnt = 1;
-				input_mt_slot(ts->input, 0);
-				input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-				input_report_abs(ts->input, ABS_MT_POSITION_X, x);
-				input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
-				input_report_key(ts->input, BTN_TOUCH, 1);
-				input_sync(ts->input);
+				axs_report_down(ts, x, y);
 				if (time_after(jiffies, ts->last_dbg + HZ / 2)) {
 					ts->last_dbg = jiffies;
 					pr_info("axs15231b_ts: raw=(%d,%d) mapped=(%d,%d) data=%*ph\n",
@@ -330,10 +332,7 @@ static void axs_poll_work(struct work_struct *work)
 		ts->move_cnt = 0;
 		if (ts->down) {
 			ts->down = false;
-			input_mt_slot(ts->input, 0);
-			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
-			input_report_key(ts->input, BTN_TOUCH, 0);
-			input_sync(ts->input);
+			axs_report_up(ts);
 		}
 	}
 
@@ -356,16 +355,14 @@ static int axs_fb_notifier(struct notifier_block *nb, unsigned long event, void 
 		axs_active_ts->move_cnt = 0;
 		if (axs_active_ts->down) {
 			axs_active_ts->down = false;
-			input_mt_slot(axs_active_ts->input, 0);
-			input_mt_report_slot_state(axs_active_ts->input, MT_TOOL_FINGER, false);
-			input_report_key(axs_active_ts->input, BTN_TOUCH, 0);
-			input_sync(axs_active_ts->input);
+			axs_report_up(axs_active_ts);
 		}
 		pr_info("axs15231b_ts: fb blank, polling stopped\n");
 	} else if (blank == FB_BLANK_UNBLANK) {
 		axs_active_ts->screen_on = true;
 		axs_active_ts->screen_on_jiffies = jiffies;
 		axs_active_ts->err_streak = 0;
+		axs_active_ts->succ_streak = 0;
 		axs_active_ts->cand_cnt = 0;
 		axs_active_ts->move_cnt = 0;
 		schedule_delayed_work(&axs_active_ts->work, msecs_to_jiffies(AXS_POLL_MS));
@@ -383,7 +380,7 @@ static int axs_ts_probe(struct i2c_client *client,
 {
 	struct axs_ts *ts;
 	struct input_dev *input;
-	int err, x, y;
+	int err, x = 0, y = 0;
 	bool down = false;
 	u8 ver = 0;
 
@@ -406,25 +403,7 @@ static int axs_ts_probe(struct i2c_client *client,
 
 	/* Power the panel (VGP1) before the first I2C transfer. */
 	axs_vtouch_setup();
-	msleep(20);
-
-	err = axs_read_point(ts, &x, &y, &down);
-	if (err) {
-		pr_warn("axs15231b_ts: i2c-%d addr 0x%02x no response (%d), resetting vgp1\n",
-			client->adapter->nr, client->addr, err);
-		axs_vtouch_reset();
-		err = axs_read_point(ts, &x, &y, &down);
-	}
-	if (err) {
-		pr_err("axs15231b_ts: i2c-%d addr 0x%02x still not responding (%d)\n",
-		       client->adapter->nr, client->addr, err);
-		goto err_free;
-	}
-
-	err = axs_read_fw_version(ts, &ver);
-	pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered, fwver=%s0x%02x raw=%*ph\n",
-		client->adapter->nr, client->addr,
-		err ? "read-failed " : "", ver, AXS_READ_LEN, ts->last_raw);
+	msleep(30);
 
 	input->name = "axs15231b_ts";
 	input->phys = "input/axs15231b_ts";
@@ -443,10 +422,28 @@ static int axs_ts_probe(struct i2c_client *client,
 	if (err)
 		goto err_free;
 
+	/*
+	 * Best-effort handshake only.  The controller may still be powering
+	 * up here, so a NACK must not prevent the input device registration;
+	 * the poll worker keeps retrying.
+	 */
+	err = axs_read_point(ts, &x, &y, &down);
+	if (!err) {
+		int ferr = axs_read_fw_version(ts, &ver);
+
+		pr_info("axs15231b_ts: answered on i2c-%d addr 0x%02x, fwver=%s0x%02x raw=%*ph\n",
+			client->adapter->nr, client->addr,
+			ferr ? "read-failed " : "", ver,
+			AXS_READ_LEN, ts->last_raw);
+	} else {
+		pr_warn("axs15231b_ts: i2c-%d addr 0x%02x no response at probe (%d), will retry\n",
+			client->adapter->nr, client->addr, err);
+	}
+
 	INIT_DELAYED_WORK(&ts->work, axs_poll_work);
 	axs_active_ts = ts;
 	fb_register_client(&axs_fb_nb);
-	schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
+	schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_ERR_POLL_MS));
 	pr_info("axs15231b_ts: ready on i2c-%d addr 0x%02x, %dx%d\n",
 		client->adapter->nr, client->addr, axs_x_max, axs_y_max);
 	return 0;
@@ -496,20 +493,20 @@ static int __init axs_ts_init(void)
 	struct i2c_board_info info = {
 		I2C_BOARD_INFO("axs15231b_ts", AXS_I2C_ADDR)
 	};
-	struct i2c_client *client;
+	int err;
 
 	adap = i2c_get_adapter(axs_bus);
 	if (!adap) {
 		pr_err("axs15231b_ts: i2c adapter %d not found\n", axs_bus);
 		return -ENODEV;
 	}
-	client = i2c_new_device(adap, &info);
-	i2c_put_adapter(adap);
-	if (!client) {
+	if (!i2c_new_device(adap, &info))
 		pr_err("axs15231b_ts: failed to instantiate i2c-%d client\n", axs_bus);
-		return -ENODEV;
-	}
-	return i2c_register_driver(THIS_MODULE, &axs_ts_driver);
+	i2c_put_adapter(adap);
+	err = i2c_register_driver(THIS_MODULE, &axs_ts_driver);
+	if (err)
+		pr_err("axs15231b_ts: i2c_register_driver failed (%d)\n", err);
+	return err;
 }
 
 static void __exit axs_ts_exit(void)

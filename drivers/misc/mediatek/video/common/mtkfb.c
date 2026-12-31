@@ -1548,6 +1548,7 @@ static void mtkfb_blank_resume(void);
 #if defined(CONFIG_PM_AUTOSLEEP)
 static int mtkfb_blank(int blank_mode, struct fb_info *info)
 {
+	pr_info("AXSWAKE: mtkfb_blank mode=%d\n", blank_mode);
 	switch (blank_mode) {
 	case FB_BLANK_UNBLANK:
 	case FB_BLANK_NORMAL:

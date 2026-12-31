@@ -3859,12 +3859,14 @@ int primary_display_resume(void)
 	DISP_STATUS ret = DISP_STATUS_OK;
 
 	DISPMSG("primary_display_resume begin\n");
+	pr_info("AXSWAKE: primary_display_resume begin state=%d\n", pgc->state);
 	MMProfileLogEx(ddp_mmp_get_events()->primary_resume, MMProfileFlagStart,
 		       0, 0);
 
 	_primary_path_lock(__func__);
 	if (pgc->state != DISP_SLEPT) {
 		DISPMSG("primary display path is already resume, skip\n");
+		pr_info("AXSWAKE: resume skipped, state=%d\n", pgc->state);
 		goto done;
 	}
 	MMProfileLogEx(ddp_mmp_get_events()->primary_resume, MMProfileFlagPulse,
@@ -3876,6 +3878,7 @@ int primary_display_resume(void)
 		DISPMSG("[POWER]path power on is decouple mirror mode[end]\n");
 		dpmgr_path_power_on(pgc->ovl2mem_path_handle, CMDQ_DISABLE);
 	}
+	pr_info("AXSWAKE: path power_on done\n");
 	DISPDBG("dpmanager path power on[end]\n");
 
 	MMProfileLogEx(ddp_mmp_get_events()->primary_resume, MMProfileFlagPulse,
@@ -3965,6 +3968,7 @@ int primary_display_resume(void)
 		data_config->dst_dirty = 1;
 
 		ret = dpmgr_path_config(pgc->dpmgr_handle, data_config, NULL);
+		pr_info("AXSWAKE: path config ret=%d\n", ret);
 		MMProfileLogEx(ddp_mmp_get_events()->primary_resume,
 			       MMProfileFlagPulse, 2, 2);
 		if (primary_display_is_decouple_mode()) {
@@ -3984,7 +3988,9 @@ int primary_display_resume(void)
 		       0, 3);
 
 	DISPDBG("[POWER]lcm resume[begin]\n");
+	pr_info("AXSWAKE: lcm resume begin\n");
 	disp_lcm_resume(pgc->plcm);
+	pr_info("AXSWAKE: lcm resume done\n");
 	DISPDBG("[POWER]lcm resume[end]\n");
 
 	MMProfileLogEx(ddp_mmp_get_events()->primary_resume, MMProfileFlagPulse,
@@ -4007,6 +4013,7 @@ int primary_display_resume(void)
 		DISPMSG("[POWER]path start is decouple mirror mode[end]\n");
 		dpmgr_path_start(pgc->ovl2mem_path_handle, CMDQ_DISABLE);
 	}
+	pr_info("AXSWAKE: path start done\n");
 	DISPDBG("[POWER]dpmgr path start[end]\n");
 
 	MMProfileLogEx(ddp_mmp_get_events()->primary_resume, MMProfileFlagPulse,
@@ -4092,6 +4099,7 @@ done:
 	MMProfileLogEx(ddp_mmp_get_events()->primary_resume, MMProfileFlagEnd,
 		       0, 0);
 
+	pr_info("AXSWAKE: primary_display_resume end state=%d\n", pgc->state);
 	DISPMSG("primary_display_resume end\n");
 	return 0;
 }
