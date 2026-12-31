@@ -51,6 +51,8 @@ struct axs_ts {
 	bool down;
 	unsigned long last_dbg;
 	int raw_x, raw_y;
+	int err_streak;
+	int cand_x, cand_y, cand_cnt;
 	u8 last_raw[AXS_READ_LEN];
 };
 
@@ -111,19 +113,52 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 	return 0;
 }
 
+/*
+ * The controller can return single-frame bogus contact reports when polled
+ * (seen as endless phantom DOWN/UP on getevent, which keeps Android from
+ * turning the screen on).  Require 3 consecutive, spatially consistent
+ * frames before reporting a contact, and stop polling an adapter that keeps
+ * returning I2C errors instead of flooding dmesg with ACKERR.
+ */
+#define AXS_STABLE_FRAMES	3
+#define AXS_MOVE_TOL		24
+#define AXS_MAX_I2C_ERRORS	3
+
 static void axs_poll_work(struct work_struct *work)
 {
 	struct axs_ts *ts = container_of(to_delayed_work(work), struct axs_ts, work);
 	int x = 0, y = 0;
 	bool down = false;
+	int ret;
 
-	if (!axs_read_point(ts, &x, &y, &down)) {
-		if (down) {
+	ret = axs_read_point(ts, &x, &y, &down);
+	if (ret) {
+		if (++ts->err_streak >= AXS_MAX_I2C_ERRORS) {
+			pr_warn("axs15231b_ts: i2c-%d addr 0x%02x no response (%d), stop polling\n",
+				ts->client->adapter->nr, ts->client->addr, ret);
+			return;
+		}
+		goto resched;
+	}
+	ts->err_streak = 0;
+
+	if (down) {
+		if (ts->cand_cnt && abs(x - ts->cand_x) <= AXS_MOVE_TOL &&
+		    abs(y - ts->cand_y) <= AXS_MOVE_TOL) {
+			ts->cand_cnt++;
+		} else {
+			ts->cand_x = x;
+			ts->cand_y = y;
+			ts->cand_cnt = 1;
+		}
+		if (!ts->down && ts->cand_cnt >= AXS_STABLE_FRAMES) {
+			ts->down = true;
 			input_mt_slot(ts->input, 0);
 			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
 			input_report_abs(ts->input, ABS_MT_POSITION_X, x);
 			input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
 			input_report_key(ts->input, BTN_TOUCH, 1);
+			input_sync(ts->input);
 			if (time_after(jiffies, ts->last_dbg + HZ / 2)) {
 				ts->last_dbg = jiffies;
 				pr_info("axs15231b_ts: raw=(%d,%d) mapped=(%d,%d) data=%*ph\n",
@@ -132,14 +167,23 @@ static void axs_poll_work(struct work_struct *work)
 			}
 		} else if (ts->down) {
 			input_mt_slot(ts->input, 0);
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+			input_report_abs(ts->input, ABS_MT_POSITION_X, x);
+			input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
+			input_sync(ts->input);
+		}
+	} else {
+		ts->cand_cnt = 0;
+		if (ts->down) {
+			ts->down = false;
+			input_mt_slot(ts->input, 0);
 			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
 			input_report_key(ts->input, BTN_TOUCH, 0);
-		}
-		if (down || ts->down)
 			input_sync(ts->input);
-		ts->down = down;
+		}
 	}
 
+resched:
 	schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
 }
 
@@ -177,6 +221,19 @@ static int axs_ts_probe(struct i2c_client *client,
 			dev_dbg(&client->dev, "axs15231b_ts: no response on i2c-%d (%d)\n",
 				client->adapter->nr, err);
 			goto err_free;
+		}
+		/* An all-zero reply means the bus floats high with no chip
+		 * answering; do not start polling on such an adapter. */
+		{
+			int i, nonzero = 0;
+
+			for (i = 0; i < AXS_READ_LEN; i++)
+				nonzero |= ts->last_raw[i];
+			if (!nonzero) {
+				dev_dbg(&client->dev, "axs15231b_ts: all-zero reply on i2c-%d\n",
+					client->adapter->nr);
+				goto err_free;
+			}
 		}
 		pr_info("axs15231b_ts: i2c-%d addr 0x%02x answered (down=%d)\n",
 			client->adapter->nr, client->addr, down);
