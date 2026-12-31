@@ -197,7 +197,25 @@ static struct platform_driver gpio_kpd_driver = {
 
 static int __init gpio_kpd_init(void)
 {
-	return platform_driver_register(&gpio_kpd_driver);
+	struct device_node *np;
+	int ret;
+
+	ret = platform_driver_register(&gpio_kpd_driver);
+	if (ret)
+		return ret;
+
+	/* gpio_kpd@17 is a child of the eintc interrupt controller, not of
+	 * simple-bus, so the kernel never creates a platform_device for it
+	 * automatically.  Create one explicitly so gpio_kpd_probe() runs. */
+	np = of_find_compatible_node(NULL, NULL, "mediatek, gpio-kpd-eint");
+	if (np) {
+		if (!of_platform_device_create(np, "gpio_kpd", NULL))
+			pr_err("gpio_kpd: failed to create platform device\n");
+		of_node_put(np);
+	} else {
+		pr_err("gpio_kpd: no gpio-kpd-eint node in DTS\n");
+	}
+	return 0;
 }
 
 static void __exit gpio_kpd_exit(void)

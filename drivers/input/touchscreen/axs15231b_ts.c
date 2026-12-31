@@ -49,7 +49,8 @@ struct axs_ts {
 	struct input_dev *input;
 	struct delayed_work work;
 	bool down;
-	unsigned int dbg;
+	unsigned long last_dbg;
+	int raw_x, raw_y;
 	u8 last_raw[AXS_READ_LEN];
 };
 
@@ -77,10 +78,16 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 
 	rx = ((buf[2] & 0x0f) << 8) | buf[3];
 	ry = ((buf[4] & 0x0f) << 8) | buf[5];
-	if (rx > axs_x_max || ry > axs_y_max) {
+	/* The controller reports 12-bit raw coordinates which may be in a
+	 * different orientation/range than the 240x1020 panel.  Accept the
+	 * whole 12-bit range and clamp to the panel for now, while logging the
+	 * raw bytes so the exact mapping can be calibrated. */
+	if (rx > 4095 || ry > 4095) {
 		*down = false;
 		return 0;
 	}
+	ts->raw_x = rx;
+	ts->raw_y = ry;
 	*x = rx;
 	*y = ry;
 	if (axs_swap_xy) {
@@ -117,9 +124,12 @@ static void axs_poll_work(struct work_struct *work)
 			input_report_abs(ts->input, ABS_MT_POSITION_X, x);
 			input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
 			input_report_key(ts->input, BTN_TOUCH, 1);
-			if (ts->dbg++ < 8)
-				pr_info("axs15231b_ts: down (%d,%d) raw %*ph\n",
-					x, y, AXS_READ_LEN, ts->last_raw);
+			if (time_after(jiffies, ts->last_dbg + HZ / 2)) {
+				ts->last_dbg = jiffies;
+				pr_info("axs15231b_ts: raw=(%d,%d) mapped=(%d,%d) data=%*ph\n",
+					ts->raw_x, ts->raw_y, x, y,
+					AXS_READ_LEN, ts->last_raw);
+			}
 		} else if (ts->down) {
 			input_mt_slot(ts->input, 0);
 			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
