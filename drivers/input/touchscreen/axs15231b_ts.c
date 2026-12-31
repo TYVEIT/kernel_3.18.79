@@ -37,7 +37,7 @@
 #define AXS_POLL_MS		10
 #define AXS_ERR_POLL_MS		250
 #define AXS_ERR_RECOVERY	4
-#define AXS_STABLE_FRAMES	3
+#define AXS_STABLE_FRAMES	5
 #define AXS_MOVE_TOL		24
 #define AXS_MAX_JUMP		80
 
@@ -65,6 +65,7 @@ struct axs_ts {
 	struct delayed_work work;
 	bool down;
 	bool screen_on;
+	unsigned long screen_on_jiffies;
 	unsigned long last_dbg;
 	unsigned long last_raw_dbg;
 	unsigned long last_recovery;
@@ -113,21 +114,25 @@ static int axs_read_point(struct axs_ts *ts, int *x, int *y, bool *down)
 
 	memcpy(ts->last_raw, buf, AXS_READ_LEN);
 
-	/* Sample contact frames so the exact protocol/pressure fields can be
-	 * verified against real touches on this panel. */
-	if (buf[0] == 0 && buf[1] > 0 &&
-	    time_after(jiffies, ts->last_raw_dbg + HZ)) {
+	/* Exact frame validation from the stock closed-source axs_ts V2.1.6
+	 * parser (recovered from the stock kernel image):
+	 *   buf[0] == 0, (buf[1] >> 4) == 0, (buf[4] >> 4) == 0
+	 * The two nibble checks were missing from our driver; without them
+	 * random I2C noise frames are accepted as contacts and show up as
+	 * phantom "white dots" even when nobody touches the panel. */
+	if (buf[0] != 0 || (buf[1] >> 4) != 0 ||
+	    (buf[1] & 0x0f) == 0 || (buf[1] & 0x0f) > 2 ||
+	    (buf[4] >> 4) != 0) {
+		*down = false;
+		return 0;
+	}
+
+	/* Sample valid contact frames so the exact protocol/pressure fields
+	 * can be verified against real touches on this panel. */
+	if (time_after(jiffies, ts->last_raw_dbg + HZ)) {
 		ts->last_raw_dbg = jiffies;
 		pr_info("axs15231b_ts: frame data=%*ph\n",
 			AXS_READ_LEN, ts->last_raw);
-	}
-
-	/* ESPHome AXS15231B layout: buf[0]==0 & buf[1]>=1 means a contact.
-	 * Reject obviously bogus frames so noise can never generate phantom
-	 * touches (which Android turns into a runaway pointer). */
-	if (buf[0] != 0 || buf[1] == 0 || buf[1] > 2) {
-		*down = false;
-		return 0;
 	}
 
 	rx = ((buf[2] & 0x0f) << 8) | buf[3];
@@ -182,6 +187,14 @@ static void axs_poll_work(struct work_struct *work)
 
 	if (!ts->screen_on)
 		return;
+	/* The controller can emit stale register contents right after display
+	 * wake; discard the first 200ms of frames so they cannot become
+	 * phantom contacts ("white dots"). */
+	if (ts->screen_on_jiffies &&
+	    time_before(jiffies, ts->screen_on_jiffies + msecs_to_jiffies(200))) {
+		schedule_delayed_work(&ts->work, msecs_to_jiffies(AXS_POLL_MS));
+		return;
+	}
 
 	ret = axs_read_point(ts, &x, &y, &down);
 	if (ret) {
@@ -286,9 +299,14 @@ static int axs_fb_notifier(struct notifier_block *nb, unsigned long event, void 
 		}
 		pr_info("axs15231b_ts: fb blank, polling stopped\n");
 	} else if (blank == FB_BLANK_UNBLANK) {
+		/* VGP1 is held enabled continuously; power-cycling it on every
+		 * wake resets the controller and makes it emit stale contact
+		 * frames.  Only cycle the supply on actual I2C failure. */
 		axs_active_ts->screen_on = true;
+		axs_active_ts->screen_on_jiffies = jiffies;
 		axs_active_ts->err_streak = 0;
-		axs_vtouch_cycle();
+		axs_active_ts->cand_cnt = 0;
+		axs_active_ts->move_cnt = 0;
 		schedule_delayed_work(&axs_active_ts->work, msecs_to_jiffies(AXS_POLL_MS));
 		pr_info("axs15231b_ts: fb unblank, polling restarted\n");
 	}
